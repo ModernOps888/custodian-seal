@@ -3,317 +3,468 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Custodian Seal — Precision Code Verification Instrument</title>
+  <title>Custodian Seal: Code Verification Cockpit</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 44 44'%3E%3Crect width='44' height='44' rx='10' fill='%23151412'/%3E%3Ccircle cx='22' cy='22' r='17' fill='none' stroke='%23C6A259' stroke-width='1.8'/%3E%3Cpolygon points='22,7 26,18 37,22 26,26 22,37 18,26 7,22 18,18' fill='none' stroke='%23F7F4EE' stroke-width='1.4'/%3E%3Ccircle cx='22' cy='22' r='3.2' fill='%23C6A259'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <header class="escapement-bar">
-    <div class="brand-lockup">
-      <svg class="hallmark-crest" viewBox="0 0 44 44" aria-hidden="true">
-        <circle cx="22" cy="22" r="20" fill="none" stroke="#9A7B3E" stroke-width="1.5" />
-        <circle cx="22" cy="22" r="16" fill="none" stroke="#151412" stroke-width="0.9" stroke-dasharray="1.5 2.5" />
-        <polygon points="22,6 26,18 38,22 26,26 22,38 18,26 6,22 18,18" fill="none" stroke="#151412" stroke-width="1.2" />
-        <circle cx="22" cy="22" r="3" fill="#9A7B3E" />
-      </svg>
-      <div>
-        <div class="brand-title">CUSTODIAN SEAL</div>
-        <div class="brand-subtitle">Independent Code Assay &amp; Proof-Carrying Verification Instrument</div>
+  <div class="app-frame">
+    <!-- NATIVE LEFT NAVIGATION RAIL -->
+    <aside class="nav-rail" aria-label="Primary Navigation">
+      <div class="rail-brand">
+        <svg class="hallmark-crest" viewBox="0 0 44 44" aria-hidden="true">
+          <circle cx="22" cy="22" r="20" fill="none" stroke="#9A7B3E" stroke-width="1.6" />
+          <circle cx="22" cy="22" r="16" fill="none" stroke="#151412" stroke-width="0.9" stroke-dasharray="1.5 2.5" />
+          <polygon points="22,6 26,18 38,22 26,26 22,38 18,26 6,22 18,18" fill="none" stroke="#151412" stroke-width="1.3" />
+          <circle cx="22" cy="22" r="3.2" fill="#9A7B3E" />
+        </svg>
+        <div class="rail-brand-text">
+          <div class="brand-title">CUSTODIAN SEAL</div>
+          <div class="brand-version" id="brand-version">Local Instrument v0.3.0</div>
+        </div>
       </div>
+
+      <div class="rail-section-label">INSTRUMENT VIEWS</div>
+      <nav class="rail-nav" role="tablist" aria-orientation="vertical">
+        <button class="nav-item active" data-view="workbench" role="tab" aria-selected="true">
+          <span class="nav-dot"></span>
+          <span class="nav-label">Assay Workbench</span>
+          <span class="nav-badge" id="nav-badge-findings">0</span>
+        </button>
+        <button class="nav-item" data-view="incidents" role="tab" aria-selected="false">
+          <span class="nav-dot"></span>
+          <span class="nav-label">Enterprise Proof Lab</span>
+          <span class="nav-badge" id="nav-badge-incidents">9</span>
+        </button>
+        <button class="nav-item" data-view="ledger" role="tab" aria-selected="false">
+          <span class="nav-dot"></span>
+          <span class="nav-label">Run Ledger &amp; Metrics</span>
+          <span class="nav-badge" id="nav-badge-runs">0</span>
+        </button>
+        <button class="nav-item" data-view="seal" role="tab" aria-selected="false">
+          <span class="nav-dot"></span>
+          <span class="nav-label">Seal Verifier</span>
+          <span class="nav-badge">DSSE</span>
+        </button>
+      </nav>
+
+      <div class="rail-section-label">ALLOWED WORKSPACES</div>
+      <div class="repo-list" id="sidebar-repo-list">
+        <div class="repo-empty">Loading configured roots...</div>
+      </div>
+
+      <div class="rail-footer">
+        <div class="posture-card">
+          <div class="posture-row">
+            <span class="posture-key">ISOLATION</span>
+            <span class="posture-val mono" id="pill-sandbox" title="Active execution isolation backend">Checking...</span>
+          </div>
+          <div class="posture-sub" id="pill-sandbox-grade">Checking sandbox grade...</div>
+          <div class="posture-divider"></div>
+          <div class="posture-row">
+            <span class="posture-key">KEY</span>
+            <span class="posture-val brass mono" id="pill-pubkey" title="Active Ed25519 signing public key">Loading...</span>
+          </div>
+          <div class="posture-sub" id="pill-key-mode">Pinned offline Ed25519</div>
+        </div>
+        <div class="kbd-hint">Tip: Press <kbd>Ctrl</kbd>+<kbd>Enter</kbd> to run assay</div>
+      </div>
+    </aside>
+
+    <!-- MAIN INSTRUMENT CANVAS -->
+    <div class="main-canvas">
+      <header class="context-bar">
+        <div class="context-left">
+          <h1 class="view-heading" id="active-view-title">Assay Workbench</h1>
+          <span class="context-sub" id="context-subtitle">Inspecting repository integrity, test-suite honesty, and cryptographic proof.</span>
+        </div>
+        <div class="context-actions">
+          <span class="live-chip" id="context-run-chip">Ready</span>
+          <button type="button" class="btn-secondary btn-sm" id="btn-jump-incidents">Run 9 Live Proofs</button>
+        </div>
+      </header>
+
+      <main class="caliber-shell">
+        <!-- PLAIN-ENGLISH VERDICT BANNER -->
+        <section class="verdict-banner neutral" id="verdict-banner" aria-live="polite">
+          <div class="vb-left">
+            <span class="verdict-stamp neutral" id="banner-stamp">AWAITING ASSAY</span>
+            <div class="vb-copy">
+              <strong id="banner-headline">Select any allowed repository on the left and run a verification assay.</strong>
+              <p id="banner-explain">Custodian Seal checks static security rules, audits test edge-case coverage, injects real sleeper bugs in isolated sandboxes, and signs the evidence with Ed25519.</p>
+            </div>
+          </div>
+          <div class="vb-meta">
+            <span class="mono" id="banner-target">No target loaded</span>
+            <span class="mono" id="banner-timestamp"></span>
+          </div>
+        </section>
+
+        <!-- 4 PRIMARY SELF-EXPLANATORY METRIC DIALS -->
+        <section class="dials-grid" aria-label="Primary Verification Metrics">
+          <article class="dial-card" id="card-verdict">
+            <div class="dial-head">
+              <span class="dial-index">01</span>
+              <span class="dial-label">MERGE GATE &amp; TRUST SCORE</span>
+            </div>
+            <div class="dial-body-row">
+              <svg class="chrono-gauge" viewBox="0 0 120 72" aria-hidden="true">
+                <path d="M 14 62 A 46 46 0 0 1 106 62" fill="none" stroke="#DDD7CC" stroke-width="7" stroke-linecap="butt" />
+                <path id="gauge-trust-arc" d="M 14 62 A 46 46 0 0 1 106 62" fill="none" stroke="#151412" stroke-width="7" stroke-dasharray="145" stroke-dashoffset="145" />
+                <line id="gauge-trust-needle" x1="60" y1="62" x2="22" y2="62" stroke="#9A7B3E" stroke-width="2" />
+                <circle cx="60" cy="62" r="4" fill="#151412" />
+              </svg>
+              <div class="dial-readout">
+                <div class="dial-figure" id="metric-trust">--</div>
+                <div class="verdict-stamp neutral" id="metric-decision">AWAITING ASSAY</div>
+              </div>
+            </div>
+            <div class="mini-pills" id="metric-severity-pills">
+              <span class="mini-pill">0 Crit</span>
+              <span class="mini-pill">0 High</span>
+              <span class="mini-pill">0 Med</span>
+            </div>
+            <p class="dial-explain">Overall gate decision signed with Ed25519. Any critical defect, surviving critical sleeper bug, or score below 60 blocks merge.</p>
+          </article>
+
+          <article class="dial-card" id="card-killrate">
+            <div class="dial-head">
+              <span class="dial-index">02</span>
+              <span class="dial-label">SLEEPER-BUG CATCH RATE</span>
+            </div>
+            <div class="dial-body-row">
+              <svg class="chrono-gauge" viewBox="0 0 120 72" aria-hidden="true">
+                <path d="M 14 62 A 46 46 0 0 1 106 62" fill="none" stroke="#DDD7CC" stroke-width="7" />
+                <path id="gauge-kill-arc" d="M 14 62 A 46 46 0 0 1 106 62" fill="none" stroke="#176A45" stroke-width="7" stroke-dasharray="145" stroke-dashoffset="145" />
+                <line id="gauge-kill-needle" x1="60" y1="62" x2="22" y2="62" stroke="#9A7B3E" stroke-width="2" />
+                <circle cx="60" cy="62" r="4" fill="#151412" />
+              </svg>
+              <div class="dial-readout">
+                <div class="dial-figure" id="metric-kill">--</div>
+                <div class="dial-sub" id="metric-kill-detail">No mutants run yet</div>
+              </div>
+            </div>
+            <div class="split-bar" aria-label="Caught vs Missed Poisons">
+              <div class="split-caught" id="bar-caught"></div>
+              <div class="split-missed" id="bar-missed"></div>
+            </div>
+            <div class="mini-pills" id="metric-poison-pills">
+              <span class="mini-pill">Caught: 0</span>
+              <span class="mini-pill">Missed: 0</span>
+              <span class="mini-pill">Stillborn: 0</span>
+            </div>
+            <p class="dial-explain">Share of deliberately injected bugs caught by your tests. Missed bugs prove green CI is blind to broken logic.</p>
+          </article>
+
+          <article class="dial-card" id="card-blindspot">
+            <div class="dial-head">
+              <span class="dial-index">03</span>
+              <span class="dial-label">TEST EDGE-CASE COVERAGE</span>
+            </div>
+            <div class="dial-metric-stack">
+              <div class="dial-top-inline">
+                <div class="dial-figure" id="metric-oracle">--</div>
+                <span class="dial-sub" id="metric-tautology-badge">0 tautologies</span>
+              </div>
+              <div class="meter-track"><div class="meter-fill" id="meter-oracle"></div></div>
+              <div class="axis-pills" id="metric-axis-pills">
+                <span class="axis-pill">Value</span>
+                <span class="axis-pill">Errors</span>
+                <span class="axis-pill">Zero/Neg</span>
+                <span class="axis-pill">Null</span>
+                <span class="axis-pill">Empty</span>
+                <span class="axis-pill">Authz</span>
+              </div>
+            </div>
+            <p class="dial-explain">Checks executable test lines (ignoring comments) for value assertions, negative/error paths, boundaries, and tautologies.</p>
+          </article>
+
+          <article class="dial-card" id="card-isolation">
+            <div class="dial-head">
+              <span class="dial-index">04</span>
+              <span class="dial-label">ISOLATION &amp; SEAL PROOF</span>
+            </div>
+            <div class="dial-metric-stack">
+              <div class="dial-figure small" id="metric-tier">TIER --</div>
+              <div class="dial-sub" id="metric-isolation-detail">Secrets stripped: 0 | Framing stripped: 0</div>
+              <div class="digest-row">
+                <span class="dial-sub mono" id="metric-digest">SHA-256: --</span>
+                <button type="button" class="btn-tiny" id="btn-copy-digest" hidden>Copy</button>
+              </div>
+            </div>
+            <p class="dial-explain">Every mutant runs in a fresh isolated copy with .git, .env, and keys removed, sealed with pinned Ed25519 and in-toto DSSE.</p>
+          </article>
+        </section>
+
+        <!-- VIEW 1: ASSAY WORKBENCH -->
+        <section class="view-pane active" id="view-workbench">
+          <div class="panel control-panel">
+            <div class="panel-header compact">
+              <div>
+                <h2>Run Repository Verification</h2>
+                <p class="muted">Pick a configured repository from the sidebar or path field below. Runs completely offline on this machine.</p>
+              </div>
+              <div class="mode-toggle" role="group" aria-label="Verification Mode">
+                <button type="button" class="mode-btn active" id="mode-full">Full Autopoisoning</button>
+                <button type="button" class="mode-btn" id="mode-fast">Fast Static + Oracle</button>
+              </div>
+            </div>
+
+            <form id="verify-form" class="assay-form">
+              <div class="form-row">
+                <label class="field grow">
+                  <span>Target Repository Path (confined to allowed workspace roots)</span>
+                  <input type="text" id="input-repo-path" placeholder="Select from left sidebar or enter allowed path..." required />
+                </label>
+                <label class="field narrow" id="field-max-poisons">
+                  <span>Max Poisons</span>
+                  <input type="number" id="input-max-poisons" value="16" min="1" max="64" />
+                </label>
+                <input type="checkbox" id="input-skip-poison" class="sr-only" />
+              </div>
+
+              <details class="optional-inputs">
+                <summary>Optional Inputs: Normative SPEC.md, PR Description (Framing Sanitizer), or Unified Git Diff</summary>
+                <div class="optional-grid">
+                  <label class="field">
+                    <span>Normative SPEC.md (Claim-to-Obligation Firewall)</span>
+                    <textarea id="input-spec" rows="3" placeholder="- Transfers MUST reject cross-tenant callers.&#10;- Transfers MUST reject zero or negative amounts."></textarea>
+                  </label>
+                  <label class="field">
+                    <span>PR Description / Metadata (Bias &amp; Trojan Unicode Stripper)</span>
+                    <textarea id="input-pr-meta" rows="3" placeholder="Optional PR description to sanitize before review..."></textarea>
+                  </label>
+                  <label class="field full-span">
+                    <span>Unified Git Diff (Optional: Scope Autopoisoning Strictly to Changed Lines)</span>
+                    <textarea id="input-diff" rows="3" placeholder="--- a/src/auth.ts&#10;+++ b/src/auth.ts&#10;@@ -10,3 +10,3 @@"></textarea>
+                  </label>
+                </div>
+              </details>
+
+              <div class="progress-bar-wrap" id="assay-progress" hidden>
+                <div class="progress-track"><div class="progress-indeterminate"></div></div>
+                <span class="mono progress-label" id="assay-progress-text">Running verification...</span>
+              </div>
+
+              <div class="form-actions">
+                <button type="submit" class="btn-primary" id="btn-run-assay">Run Precision Assay</button>
+                <span class="run-status" id="workbench-status">Ready.</span>
+                <div class="export-group" id="export-group" hidden>
+                  <button type="button" class="btn-ghost" id="btn-copy-md">Copy Markdown</button>
+                  <button type="button" class="btn-ghost" id="btn-download-cert">Cert JSON</button>
+                  <button type="button" class="btn-ghost" id="btn-download-dsse">in-toto DSSE</button>
+                  <button type="button" class="btn-ghost" id="btn-download-sarif">SARIF</button>
+                  <button type="button" class="btn-secondary btn-sm" id="btn-open-in-verifier">Verify Seal -&gt;</button>
+                </div>
+              </div>
+            </form>
+          </div>
+
+          <!-- Results Split -->
+          <div class="results-grid">
+            <div class="panel">
+              <div class="panel-header compact">
+                <div>
+                  <h3>Autopoisoning Kill Ledger</h3>
+                  <p class="muted">Click any row to see why the mutant mattered and the exact test needed to kill it.</p>
+                </div>
+                <div class="filter-pills" id="poison-filters">
+                  <button type="button" class="filter-pill active" data-filter="all">All</button>
+                  <button type="button" class="filter-pill" data-filter="SURVIVED">Missed</button>
+                  <button type="button" class="filter-pill" data-filter="KILLED">Caught</button>
+                </div>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Result</th>
+                      <th>Defect Class</th>
+                      <th>File &amp; Line</th>
+                      <th>Injected Change</th>
+                      <th>Time</th>
+                    </tr>
+                  </thead>
+                  <tbody id="tbody-poisons">
+                    <tr><td colspan="5" class="empty-row">Run Full Autopoisoning or inspect an Enterprise Proof to populate the Kill Ledger.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <div class="hint-drawer" id="poison-hint-box" hidden>
+                <div class="hint-head">
+                  <div class="hint-title" id="hint-title">Selected Poison Diagnosis</div>
+                  <span class="verdict-stamp neutral" id="hint-badge">INFO</span>
+                </div>
+                <div class="diff-preview">
+                  <div class="diff-box orig"><span class="diff-tag">ORIGINAL</span><code id="hint-orig"></code></div>
+                  <div class="diff-box mut"><span class="diff-tag">INJECTED BUG</span><code id="hint-mut"></code></div>
+                </div>
+                <p id="hint-rationale"></p>
+                <div class="hint-fix"><strong>Missing Test to Add:</strong> <span id="hint-fix-text"></span></div>
+              </div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-header compact">
+                <div>
+                  <h3>Actionable Findings</h3>
+                  <p class="muted">Concrete security, oracle, vacuity, or surviving-bug issues to resolve.</p>
+                </div>
+                <span class="mono count-chip" id="findings-count-chip">0 findings</span>
+              </div>
+              <div id="findings-list" class="findings-list">
+                <div class="empty-row">Zero findings loaded.</div>
+              </div>
+
+              <div class="dag-section">
+                <div class="panel-header compact">
+                  <div>
+                    <h3>Claim -&gt; Obligation -&gt; Evidence</h3>
+                    <p class="muted">Machine-checked proof obligations with explicit <code>UNVERIFIED</code> labels.</p>
+                  </div>
+                </div>
+                <div class="table-wrap">
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th>Status</th>
+                        <th>Obligation</th>
+                        <th>Measured Evidence</th>
+                      </tr>
+                    </thead>
+                    <tbody id="tbody-dag">
+                      <tr><td colspan="3" class="empty-row">No obligations loaded yet.</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 2: ENTERPRISE INCIDENT PROOF LAB -->
+        <section class="view-pane" id="view-incidents">
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2>Real-World 2025/2026 Enterprise Incident Proof Lab</h2>
+                <p class="muted">Executes 9 live, unmocked Python, TypeScript (Node), Rust (cargo test), Lean 4, Differential-Fuzz, Sandbox, and Ed25519 Forgery proofs on this machine.</p>
+              </div>
+              <button class="btn-primary" id="btn-run-all-incidents">Execute All 9 Live Proofs</button>
+            </div>
+            <div class="proof-banner" id="incidents-summary-banner">
+              <span>Click <strong>Execute All 9 Live Proofs</strong> to run every real-world incident end-to-end with measured timings, kill rates, and counterexamples.</span>
+            </div>
+            <div id="incidents-grid" class="incidents-grid"></div>
+          </div>
+        </section>
+
+        <!-- VIEW 3: RUN LEDGER & LONGITUDINAL DOGFOOD SCORECARD -->
+        <section class="view-pane" id="view-ledger">
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2>Longitudinal Dogfood Scorecard &amp; Unified Run Ledger</h2>
+                <p class="muted">Real metrics across CLI, IDE MCP, and Cockpit runs (benchmark lab runs tracked separately so they never inflate real numbers).</p>
+              </div>
+              <button class="btn-secondary" id="btn-refresh-ledger">Refresh Ledger</button>
+            </div>
+
+            <div class="scorecard-strip" id="metrics-scorecard">
+              <div class="score-tile">
+                <span class="score-label">REAL IDE / CLI RUNS</span>
+                <strong class="score-val" id="sc-runs">--</strong>
+                <span class="score-sub" id="sc-runs-sub">Excludes benchmark runs</span>
+              </div>
+              <div class="score-tile">
+                <span class="score-label">REAL DEFECTS CAUGHT</span>
+                <strong class="score-val" id="sc-catches">--</strong>
+                <span class="score-sub" id="sc-catches-sub">Poisons, oracle, secrets</span>
+              </div>
+              <div class="score-tile">
+                <span class="score-label">TRUE CATCH RATE</span>
+                <strong class="score-val" id="sc-kill">--</strong>
+                <span class="score-sub" id="sc-kill-sub">Excludes stillborn mutants</span>
+              </div>
+              <div class="score-tile">
+                <span class="score-label">AST STILLBORN RATE</span>
+                <strong class="score-val" id="sc-stillborn">--</strong>
+                <span class="score-sub" id="sc-stillborn-sub">Tree-sitter syntax pre-filter</span>
+              </div>
+              <div class="score-tile">
+                <span class="score-label">PINNED / STRONG SANDBOX</span>
+                <strong class="score-val" id="sc-integrity">--</strong>
+                <span class="score-sub" id="sc-integrity-sub">Ed25519 + isolation ratio</span>
+              </div>
+            </div>
+
+            <div class="ledger-toolbar">
+              <div class="filter-pills" id="ledger-source-filters">
+                <button type="button" class="filter-pill active" data-source="all">All Runs</button>
+                <button type="button" class="filter-pill" data-source="mcp">IDE MCP</button>
+                <button type="button" class="filter-pill" data-source="cli">CLI</button>
+                <button type="button" class="filter-pill" data-source="gui">Cockpit</button>
+                <button type="button" class="filter-pill" data-source="incident_lab">Proof Lab</button>
+              </div>
+              <input type="text" id="ledger-search" class="search-input" placeholder="Filter by repository name..." />
+            </div>
+
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Time (UTC)</th>
+                    <th>Source</th>
+                    <th>Repository</th>
+                    <th>Risk Tier</th>
+                    <th>Decision</th>
+                    <th>Trust</th>
+                    <th>Catch Rate</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody id="tbody-ledger">
+                  <tr><td colspan="8" class="empty-row">Loading run ledger...</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 4: OFFLINE CRYPTOGRAPHIC SEAL VERIFIER -->
+        <section class="view-pane" id="view-seal">
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2>Pinned-Key Ed25519 &amp; in-toto DSSE Seal Verifier</h2>
+                <p class="muted">Fails closed unless the cryptographic signature, SHA-256 digest, expiry window, and pinned trusted public key all pass. Accepts native certs and standard in-toto v1 DSSE envelopes.</p>
+              </div>
+            </div>
+            <div class="seal-form">
+              <label class="field">
+                <span>Pinned Trusted Public Key (Ed25519 Hex)</span>
+                <input type="text" id="seal-pubkey-input" class="mono" />
+              </label>
+              <label class="field">
+                <span>Signed Certificate JSON or Standard in-toto v1 DSSE Envelope</span>
+                <textarea id="seal-json-input" rows="11" class="mono" placeholder="Paste SignedVerificationCertificate or in-toto DSSE JSON here, or click 'Verify Seal ->' from the Workbench..."></textarea>
+              </label>
+              <label class="field checkbox-field">
+                <input type="checkbox" id="seal-allow-ephemeral" />
+                <span>Allow local ephemeral session key (dev-only; rejected by strict CI policy)</span>
+              </label>
+              <div class="form-actions">
+                <button type="button" class="btn-primary" id="btn-verify-seal">Verify Cryptographic Seal</button>
+                <button type="button" class="btn-danger" id="btn-tamper-test">Simulate 1-Field Tamper (Force AUTO_APPROVE)</button>
+              </div>
+              <div id="seal-checks-grid" class="seal-checks-grid" hidden></div>
+              <div id="seal-verify-output" class="seal-result" hidden></div>
+            </div>
+          </div>
+        </section>
+      </main>
     </div>
-
-    <nav class="tab-strip" role="tablist">
-      <button class="tab-btn active" data-view="workbench" role="tab" aria-selected="true">Assay Workbench</button>
-      <button class="tab-btn" data-view="incidents" role="tab" aria-selected="false">Enterprise Proof Lab (9)</button>
-      <button class="tab-btn" data-view="ledger" role="tab" aria-selected="false">Run Ledger</button>
-      <button class="tab-btn" data-view="seal" role="tab" aria-selected="false">Seal Verifier</button>
-    </nav>
-
-    <div class="status-pill-group">
-      <span class="mono-pill" id="pill-sandbox" title="Active execution isolation backend">SANDBOX: ...</span>
-      <span class="mono-pill brass" id="pill-pubkey" title="Active Ed25519 signing public key">KEY: ...</span>
-    </div>
-  </header>
-
-  <main class="caliber-shell">
-    <!-- 4 PRIMARY PRECISION METRIC DIALS (Always Clear & Self-Explanatory) -->
-    <section class="dials-grid" aria-label="Primary Verification Metrics">
-      <article class="dial-card" id="card-verdict">
-        <div class="dial-head">
-          <span class="dial-index">01</span>
-          <span class="dial-label">GATE VERDICT &amp; TRUST INDEX</span>
-        </div>
-        <div class="dial-body-row">
-          <svg class="chrono-gauge" viewBox="0 0 120 72" aria-hidden="true">
-            <path d="M 14 62 A 46 46 0 0 1 106 62" fill="none" stroke="#DDD7CC" stroke-width="7" stroke-linecap="butt" />
-            <path id="gauge-trust-arc" d="M 14 62 A 46 46 0 0 1 106 62" fill="none" stroke="#151412" stroke-width="7" stroke-dasharray="145" stroke-dashoffset="145" />
-            <line id="gauge-trust-needle" x1="60" y1="62" x2="22" y2="62" stroke="#9A7B3E" stroke-width="2" />
-            <circle cx="60" cy="62" r="4" fill="#151412" />
-          </svg>
-          <div>
-            <div class="dial-figure" id="metric-trust">--</div>
-            <div class="verdict-stamp neutral" id="metric-decision">AWAITING ASSAY</div>
-          </div>
-        </div>
-        <p class="dial-explain">Overall merge decision signed with Ed25519. Any surviving critical sleeper bug or score under 60 blocks merge.</p>
-      </article>
-
-      <article class="dial-card" id="card-killrate">
-        <div class="dial-head">
-          <span class="dial-index">02</span>
-          <span class="dial-label">POISON KILL RATE</span>
-        </div>
-        <div class="dial-body-row">
-          <svg class="chrono-gauge" viewBox="0 0 120 72" aria-hidden="true">
-            <path d="M 14 62 A 46 46 0 0 1 106 62" fill="none" stroke="#DDD7CC" stroke-width="7" />
-            <path id="gauge-kill-arc" d="M 14 62 A 46 46 0 0 1 106 62" fill="none" stroke="#176A45" stroke-width="7" stroke-dasharray="145" stroke-dashoffset="145" />
-            <line id="gauge-kill-needle" x1="60" y1="62" x2="22" y2="62" stroke="#9A7B3E" stroke-width="2" />
-            <circle cx="60" cy="62" r="4" fill="#151412" />
-          </svg>
-          <div>
-            <div class="dial-figure" id="metric-kill">--</div>
-            <div class="dial-sub" id="metric-kill-detail">0 killed / 0 survived</div>
-          </div>
-        </div>
-        <p class="dial-explain">Share of deliberately injected sleeper bugs caught by your tests. Surviving poisons prove green tests are blind.</p>
-      </article>
-
-      <article class="dial-card" id="card-blindspot">
-        <div class="dial-head">
-          <span class="dial-index">03</span>
-          <span class="dial-label">BLIND-SPOT COVERAGE</span>
-        </div>
-        <div class="dial-metric-stack">
-          <div class="dial-figure" id="metric-oracle">--</div>
-          <div class="meter-track"><div class="meter-fill" id="meter-oracle"></div></div>
-          <div class="dial-sub" id="metric-oracle-detail">Null, empty, 0/-1, error &amp; authz checks</div>
-        </div>
-        <p class="dial-explain">Audits executable test lines (never comments) for edge-case boundaries, exception paths, and tautology assertions.</p>
-      </article>
-
-      <article class="dial-card" id="card-isolation">
-        <div class="dial-head">
-          <span class="dial-index">04</span>
-          <span class="dial-label">ISOLATION &amp; SEAL INTEGRITY</span>
-        </div>
-        <div class="dial-metric-stack">
-          <div class="dial-figure small" id="metric-tier">TIER --</div>
-          <div class="dial-sub" id="metric-isolation-detail">Secrets stripped: -- | Biases stripped: --</div>
-          <div class="dial-sub mono" id="metric-digest">SHA-256: --</div>
-        </div>
-        <p class="dial-explain">Every mutant runs in a fresh workspace with .git, .env, and signing keys stripped to stop agent reward hacking.</p>
-      </article>
-    </section>
-
-    <!-- VIEW 1: ASSAY WORKBENCH -->
-    <section class="view-pane active" id="view-workbench">
-      <div class="panel control-panel">
-        <div class="panel-header">
-          <div>
-            <h2>Run Live Repository Assay</h2>
-            <p class="muted">Inspect any local repository inside your configured workspace roots. Executes real sandboxed tests &amp; sleeper-bug autopoisoning.</p>
-          </div>
-          <button class="btn-secondary" id="btn-jump-incidents">Run 9 Enterprise Incident Proofs →</button>
-        </div>
-
-        <form id="verify-form" class="assay-form">
-          <div class="form-row">
-            <label class="field grow">
-              <span>Repository Path (confined to allowed workspace roots)</span>
-              <input type="text" id="input-repo-path" placeholder="/path/to/repository" required />
-            </label>
-            <label class="field narrow">
-              <span>Max Poisons</span>
-              <input type="number" id="input-max-poisons" value="16" min="1" max="64" />
-            </label>
-            <label class="field checkbox-field">
-              <input type="checkbox" id="input-skip-poison" />
-              <span>Static + Oracle Only (Skip Execution)</span>
-            </label>
-          </div>
-
-          <details class="optional-inputs">
-            <summary>Optional: Paste Normative SPEC.md, PR Description (Framing Sanitizer), or Unified Git Diff</summary>
-            <div class="optional-grid">
-              <label class="field">
-                <span>Normative Spec (Information-Firewalled Claim DAG)</span>
-                <textarea id="input-spec" rows="3" placeholder="- Transfers MUST reject cross-tenant callers.&#10;- Transfers MUST reject zero or negative amounts."></textarea>
-              </label>
-              <label class="field">
-                <span>PR Description / Metadata (Stripped Against arXiv:2603.18740 Framing Bias)</span>
-                <textarea id="input-pr-meta" rows="3" placeholder="Optional PR description to test bias stripping..."></textarea>
-              </label>
-              <label class="field">
-                <span>Unified Git Diff (Optional Partial Line-Scoped Autopoisoning)</span>
-                <textarea id="input-diff" rows="3" placeholder="--- a/src/auth.ts&#10;+++ b/src/auth.ts&#10;@@ -10,3 +10,3 @@"></textarea>
-              </label>
-            </div>
-          </details>
-
-          <div class="form-actions">
-            <button type="submit" class="btn-primary" id="btn-run-assay">Run Precision Assay</button>
-            <span class="run-status" id="workbench-status">Ready.</span>
-            <div class="export-group" id="export-group" hidden>
-              <button type="button" class="btn-ghost" id="btn-copy-md">Copy Markdown Packet</button>
-              <button type="button" class="btn-ghost" id="btn-download-cert">Download Signed Cert JSON</button>
-              <button type="button" class="btn-ghost" id="btn-download-dsse">Download in-toto DSSE</button>
-              <button type="button" class="btn-ghost" id="btn-download-sarif">Download SARIF</button>
-              <button type="button" class="btn-ghost" id="btn-open-in-verifier">Verify Seal →</button>
-            </div>
-          </div>
-        </form>
-      </div>
-
-      <!-- Results Split -->
-      <div class="results-grid">
-        <div class="panel">
-          <div class="panel-header">
-            <div>
-              <h3>Autopoisoning Kill Ledger</h3>
-              <p class="muted">Every sleeper bug injected into isolated sandboxes. <strong>SURVIVED</strong> means tests stayed green on broken code.</p>
-            </div>
-          </div>
-          <div class="table-wrap">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>Outcome</th>
-                  <th>Poison Class</th>
-                  <th>Location</th>
-                  <th>Injected Mutation</th>
-                  <th>Time</th>
-                </tr>
-              </thead>
-              <tbody id="tbody-poisons">
-                <tr><td colspan="5" class="empty-row">Run an Assay or click "Inspect Evidence" on any Enterprise Incident Proof to populate the Kill Ledger.</td></tr>
-              </tbody>
-            </table>
-          </div>
-          <div class="hint-drawer" id="poison-hint-box" hidden>
-            <div class="hint-title" id="hint-title">Selected Poison Diagnosis</div>
-            <p id="hint-rationale"></p>
-            <div class="hint-fix"><strong>Killing-Test Fix:</strong> <span id="hint-fix-text"></span></div>
-          </div>
-        </div>
-
-        <div class="panel">
-          <div class="panel-header">
-            <div>
-              <h3>Claim → Obligation → Evidence</h3>
-              <p class="muted">Machine-checked verification obligations with explicit <code>UNVERIFIED</code> labels (zero hidden assumptions).</p>
-            </div>
-          </div>
-          <div class="table-wrap">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>Status</th>
-                  <th>Obligation</th>
-                  <th>Measured Evidence</th>
-                </tr>
-              </thead>
-              <tbody id="tbody-dag">
-                <tr><td colspan="3" class="empty-row">No obligations loaded yet.</td></tr>
-              </tbody>
-            </table>
-          </div>
-
-          <div class="findings-section">
-            <h3>Actionable Findings</h3>
-            <div id="findings-list" class="findings-list">
-              <div class="empty-row">No findings yet.</div>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- VIEW 2: ENTERPRISE INCIDENT PROOF LAB -->
-    <section class="view-pane" id="view-incidents">
-      <div class="panel">
-        <div class="panel-header">
-          <div>
-            <h2>Real-World 2025–2026 Enterprise Incident Proof Lab</h2>
-            <p class="muted">Executes 9 live, unmocked Python, TypeScript (Node), Rust, Lean 4, Differential-Fuzz, Sandbox, and Ed25519 Forgery proofs grounded in documented AI-coding incidents.</p>
-          </div>
-          <button class="btn-primary" id="btn-run-all-incidents">Execute All 9 Live Proofs</button>
-        </div>
-        <div class="proof-banner" id="incidents-summary-banner">
-          <span>Click <strong>Execute All 9 Live Proofs</strong> to verify Custodian Seal live on this machine with real measured timings, kill rates, and counterexamples.</span>
-        </div>
-        <div id="incidents-grid" class="incidents-grid"></div>
-      </div>
-    </section>
-
-    <!-- VIEW 3: RUN HISTORY LEDGER -->
-    <section class="view-pane" id="view-ledger">
-      <div class="panel">
-        <div class="panel-header">
-          <div>
-            <h2>Unified Run Ledger (CLI + Antigravity MCP + Cockpit)</h2>
-            <p class="muted">Shared persisted log of every verification certificate emitted by Custodian Seal. Click any row to load into the Workbench.</p>
-          </div>
-          <button class="btn-secondary" id="btn-refresh-ledger">Refresh Ledger</button>
-        </div>
-        <div class="scorecard-strip" id="metrics-scorecard">
-          <div class="score-tile"><span class="score-label">REAL IDE / CLI RUNS</span><strong class="score-val" id="sc-runs">--</strong><span class="score-sub" id="sc-runs-sub">Excludes benchmark runs</span></div>
-          <div class="score-tile"><span class="score-label">REAL DEFECTS CAUGHT</span><strong class="score-val" id="sc-catches">--</strong><span class="score-sub" id="sc-catches-sub">Poisons, oracle, secrets</span></div>
-          <div class="score-tile"><span class="score-label">TRUE ASSERTION KILL RATE</span><strong class="score-val" id="sc-kill">--</strong><span class="score-sub" id="sc-kill-sub">Excludes stillborn mutants</span></div>
-          <div class="score-tile"><span class="score-label">AST STILLBORN RATE</span><strong class="score-val" id="sc-stillborn">--</strong><span class="score-sub" id="sc-stillborn-sub">Tree-sitter syntax pre-filtered</span></div>
-          <div class="score-tile"><span class="score-label">PINNED / STRONG SANDBOX</span><strong class="score-val" id="sc-integrity">--</strong><span class="score-sub" id="sc-integrity-sub">Ed25519 + isolation ratio</span></div>
-        </div>
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>Time (UTC)</th>
-                <th>Source</th>
-                <th>Target</th>
-                <th>Risk Tier</th>
-                <th>Decision</th>
-                <th>Trust</th>
-                <th>Kill Rate</th>
-                <th>Action</th>
-              </tr>
-            </thead>
-            <tbody id="tbody-ledger">
-              <tr><td colspan="8" class="empty-row">Loading run ledger...</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-    </section>
-
-    <!-- VIEW 4: OFFLINE CRYPTOGRAPHIC SEAL VERIFIER -->
-    <section class="view-pane" id="view-seal">
-      <div class="panel">
-        <div class="panel-header">
-          <div>
-            <h2>Pinned-Key Ed25519 Cryptographic Seal Verifier</h2>
-            <p class="muted">Fails closed unless the Ed25519 envelope signature, SHA-256 bundle digest, expiry, and pinned public key ALL match. Self-signed rogue keys are rejected.</p>
-          </div>
-        </div>
-        <div class="seal-form">
-          <label class="field">
-            <span>Pinned Trusted Public Key (Ed25519 Hex)</span>
-            <input type="text" id="seal-pubkey-input" class="mono" />
-          </label>
-          <label class="field">
-            <span>Signed Certificate JSON or Standard in-toto v1 DSSE Envelope</span>
-            <textarea id="seal-json-input" rows="10" class="mono" placeholder="Paste SignedVerificationCertificate or in-toto DSSE JSON here, or click 'Verify Seal ->' from the Workbench..."></textarea>
-          </label>
-          <label class="field checkbox-field">
-            <input type="checkbox" id="seal-allow-ephemeral" />
-            <span>Allow local ephemeral session key (dev-only; rejected by strict CI policy)</span>
-          </label>
-          <div class="form-actions">
-            <button type="button" class="btn-primary" id="btn-verify-seal">Verify Cryptographic Seal</button>
-            <button type="button" class="btn-danger" id="btn-tamper-test">Simulate 1-Field Tamper (Force AUTO_APPROVE)</button>
-          </div>
-          <div id="seal-verify-output" class="seal-result" hidden></div>
-        </div>
-      </div>
-    </section>
-  </main>
+  </div>
 
   <script src="/app.js"></script>
 </body>

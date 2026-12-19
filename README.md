@@ -135,7 +135,8 @@ In addition to the 9 incident proofs, Custodian Seal was tested live against thr
 | :--- | :--- | :--- | :--- |
 | `custodian-seal` (self-assay, 6 Rust crates) | Static + Oracle | Tier 3 | **100/100 Trust**, 100.0% BlindSpotEval coverage, **0 findings** (`HUMAN_EVIDENCE_REVIEW`) |
 | `humaniser` (open-source JS/HTML tool) | Full Live Autopoisoning (`--max-poisons 6`) | Tier 2 | Baseline passed in `908 ms`; **6/6 injected null/empty-guard poisons survived** (`0.0%` kill rate -> `BLOCK`) across `app.js`, `js/detector.js`, `js/highlighter.js`, `js/humaniser.js`, `js/workbench.js` |
-| `spine` (multi-crate Rust + React 19 repo) | Static + Oracle | Tier 3 | Caught local `.env` secrets (redacted CWE-532), 2 swallowed `catch {}` blocks in `frontend/src/App.tsx`, and missing `ERROR_EXCEPTION_PATH` test coverage |
+| `spine` (multi-crate Rust + React 19 repo) | Static + Oracle | Tier 3 | Caught 2 swallowed `catch {}` blocks in `frontend/src/App.tsx` and missing `ERROR_EXCEPTION_PATH` test coverage; audited clean at **100/100 Trust** (100.0% coverage, 0 findings) after remediation |
+| `chronofact` (Rust + React epistemic backbone) | Static + Oracle | Tier 3 | Caught 2 swallowed exception handlers; audited clean at **100/100 Trust** (100.0% coverage, 0 findings) after remediation |
 
 ### Security Hardening & Independent Pentest Verification
 Custodian Seal went through three separate adversarial reviews prior to release:
