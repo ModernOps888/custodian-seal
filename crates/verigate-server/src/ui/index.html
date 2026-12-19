@@ -49,15 +49,16 @@
       </nav>
 
       <div class="rail-section-head">
-        <span class="rail-section-label">ALLOWED WORKSPACES</span>
-        <button type="button" class="rail-add-btn" id="btn-toggle-add-workspace" title="Add a local repository folder">+ Add</button>
+        <span class="rail-section-label">LOCAL WORKSPACES</span>
+        <button type="button" class="rail-add-btn" id="btn-toggle-add-workspace" title="Add a local folder on this machine">+ Add</button>
       </div>
       <div class="workspace-add-drawer" id="workspace-add-drawer" hidden>
         <div class="ws-drawer-row">
-          <button type="button" class="btn-secondary btn-xs grow" id="btn-browse-workspace">Browse Folder...</button>
+          <button type="button" class="btn-secondary btn-xs ws-browse-full" id="btn-browse-workspace">Choose Local Folder...</button>
         </div>
+        <div class="ws-drawer-hint">Directory on this machine (use GitHub URL tab for remote repos).</div>
         <div class="ws-drawer-row">
-          <input type="text" id="input-add-workspace-path" class="ws-path-input mono" placeholder="C:\path\to\repo" aria-label="Workspace directory path" />
+          <input type="text" id="input-add-workspace-path" class="ws-path-input mono" placeholder="Local folder path..." aria-label="Local workspace folder path" />
           <button type="button" class="btn-primary btn-xs" id="btn-confirm-add-workspace">Add</button>
         </div>
         <div class="ws-drawer-msg" id="workspace-add-msg" hidden></div>
@@ -259,13 +260,13 @@
           <div class="panel control-panel">
             <div class="panel-header compact">
               <div>
-                <h2>Run Repository Verification</h2>
-                <p class="muted" id="target-mode-hint">Pick a configured workspace on the left or verify a public GitHub URL in a temporary zero-hook shallow clone.</p>
+                <h2>Run Verification</h2>
+                <p class="muted" id="target-mode-hint">Pick a local workspace folder on the left or switch to GitHub URL for a temporary zero-hook shallow clone.</p>
               </div>
               <div class="control-toggles">
                 <div class="mode-toggle" role="group" aria-label="Target Source">
-                  <button type="button" class="mode-btn active" id="target-local">Local Workspace</button>
-                  <button type="button" class="mode-btn" id="target-github">GitHub Repo</button>
+                  <button type="button" class="mode-btn active" id="target-local">Local Folder</button>
+                  <button type="button" class="mode-btn" id="target-github">GitHub URL</button>
                 </div>
                 <div class="mode-toggle" role="group" aria-label="Verification Mode">
                   <button type="button" class="mode-btn active" id="mode-full">Full Autopoisoning</button>
@@ -277,8 +278,8 @@
             <form id="verify-form" class="assay-form">
               <div class="form-row">
                 <label class="field grow" id="field-local-path">
-                  <span>Target Workspace Path (confined to allowed workspace roots)</span>
-                  <input type="text" id="input-repo-path" placeholder="Select from left sidebar or enter allowed path..." required />
+                  <span>Local Workspace Folder (directory on this machine)</span>
+                  <input type="text" id="input-repo-path" placeholder="Select a local workspace on the left..." required />
                 </label>
                 <label class="field grow" id="field-github-url" hidden>
                   <span>Public GitHub URL (https://github.com/owner/repo, /tree/branch, or /pull/N)</span>

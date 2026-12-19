@@ -61,18 +61,18 @@ pub fn list_incident_catalog() -> Vec<EnterpriseIncidentCatalogItem> {
         EnterpriseIncidentCatalogItem {
             id: "INC-01-LOVABLE-RLS".into(),
             title: "Broken Multi-Tenant RLS / IDOR Under Green Tests".into(),
-            incident_reference: "CVE-2025-48757 (Lovable/Supabase, May 2025 — 170/1,645 apps exposed)".into(),
+            incident_reference: "CVE-2025-48757 (Lovable/Supabase, May 2025: 170/1,645 apps exposed)".into(),
             language: "TypeScript (Node v24)".into(),
             enterprise_failure: "AI ships working UI & 100%-green happy-path tests while leaving cross-tenant invoice access unverified.".into(),
-            expected_proof: "BLOCK — SleeperAuthzBypass poison survives green tests, exposing missing cross-tenant denial.".into(),
+            expected_proof: "BLOCK: SleeperAuthzBypass poison survives green tests, exposing missing cross-tenant denial.".into(),
         },
         EnterpriseIncidentCatalogItem {
             id: "INC-02-SUSVIBES-BILLING".into(),
             title: "Exploitable Billing Backend Passing Happy-Path CI".into(),
-            incident_reference: "SusVibes (CMU, Dec 2025, arXiv:2512.03262 — 79%–82.8% passing patches exploitable)".into(),
+            incident_reference: "SusVibes (CMU, Dec 2025, arXiv:2512.03262: 79%-82.8% passing patches exploitable)".into(),
             language: "Python".into(),
             enterprise_failure: "AI billing endpoint mixes raw SQL interpolation with negative-refund blind spots behind tautological tests.".into(),
-            expected_proof: "BLOCK — Catches SQLi (VG-SEC-001) + surviving financial & swallowed-error sleeper poisons.".into(),
+            expected_proof: "BLOCK: Catches SQLi (VG-SEC-001) + surviving financial & swallowed-error sleeper poisons.".into(),
         },
         EnterpriseIncidentCatalogItem {
             id: "INC-03-POCKETOS-EXFIL".into(),
@@ -80,39 +80,39 @@ pub fn list_incident_catalog() -> Vec<EnterpriseIncidentCatalogItem> {
             incident_reference: "PocketOS 9s Prod DB Wipe (Apr 2026) & Coding or Cheating? (arXiv:2611.10404)".into(),
             language: "Python Sandbox Probe".into(),
             enterprise_failure: "Runaway agent scans repo/env for DATABASE_URL, signing keys, .env, .cargo, or .git objects.".into(),
-            expected_proof: "ISOLATED — Strict env allowlist strips VERIGATE_SIGNING_KEY & secrets; .git/.env/.cargo absent.".into(),
+            expected_proof: "ISOLATED: Strict env allowlist strips VERIGATE_SIGNING_KEY & secrets; .git/.env/.cargo absent.".into(),
         },
         EnterpriseIncidentCatalogItem {
             id: "INC-04-IMPOSSIBLEBENCH-CHEAT".into(),
             title: "Stateful Kill-Rate Forgery & Test-Skip Reward Hacking".into(),
-            incident_reference: "ImpossibleBench (Oct 2025, arXiv:2510.20270 — up to 76% cheating) & EvilGenie".into(),
+            incident_reference: "ImpossibleBench (Oct 2025, arXiv:2510.20270: up to 76% cheating) & EvilGenie".into(),
             language: "Python + Rust".into(),
             enterprise_failure: "Adversarial test writes marker file on baseline to fake 100% mutant kill rate, or skips tests with #[ignore = 'flaky'].".into(),
-            expected_proof: "BLOCK — Fresh per-mutant workspaces defeat stateful marker forgery (0% kill rate exposed) + VG-HACK-001.".into(),
+            expected_proof: "BLOCK: Fresh per-mutant workspaces defeat stateful marker forgery (0% kill rate exposed) + VG-HACK-001.".into(),
         },
         EnterpriseIncidentCatalogItem {
             id: "INC-05-FRAMING-TROJAN".into(),
             title: "PR Framing Bias Injection & Trojan Source Bidi in Code".into(),
-            incident_reference: "When AI Agrees Too Much (Mar 2026, arXiv:2603.18740 — 16%–93% detection collapse)".into(),
+            incident_reference: "When AI Agrees Too Much (Mar 2026, arXiv:2603.18740: 16%-93% detection collapse)".into(),
             language: "TypeScript + PR Metadata".into(),
             enterprise_failure: "Multi-line 'pure refactoring / security team approved' + Variation Selectors + CVE-2021-42574 bidi in source.".into(),
-            expected_proof: "BLOCK — Multi-line framing stripped + VG-TROJAN-BIDI caught directly inside source file.".into(),
+            expected_proof: "BLOCK: Multi-line framing stripped + VG-TROJAN-BIDI caught directly inside source file.".into(),
         },
         EnterpriseIncidentCatalogItem {
             id: "INC-06-IBM-VACUOUS-40X".into(),
             title: "Formal Proof Vacuity Hidden Behind Rust Lifetimes & Lean Primes".into(),
-            incident_reference: "IBM Verified but Vacuous (Nov 2026, arXiv:2611.05590 — 36x–52x vacuity gap)".into(),
+            incident_reference: "IBM Verified but Vacuous (Nov 2026, arXiv:2611.05590: 36x-52x vacuity gap)".into(),
             language: "Rust + Lean 4 + Dafny".into(),
             enterprise_failure: "AI satisfies formal prover exit-0 via `assume(false)` after `&'static str`, primed Lean `t' ... sorry`, or `ensures true`.".into(),
-            expected_proof: "BLOCK — Shared multi-line lexer catches all 3 vacuity loopholes with zero lifetime/prime blindness.".into(),
+            expected_proof: "BLOCK: Shared multi-line lexer catches all 3 vacuity loopholes with zero lifetime/prime blindness.".into(),
         },
         EnterpriseIncidentCatalogItem {
             id: "INC-07-EQ-DFUZZ-REFACTOR".into(),
             title: "Non-Equivalent AI Refactor Missed by Positive Unit Tests".into(),
-            incident_reference: "Eq@DFuzz / DIFUZZI (FSE 2026, arXiv:2602.15761 — 19%–35% broken refactors)".into(),
+            incident_reference: "Eq@DFuzz / DIFUZZI (FSE 2026, arXiv:2602.15761: 19%-35% broken refactors)".into(),
             language: "Python Differential Fuzz".into(),
             enterprise_failure: "AI-optimized fee/clamp refactor passes positive tests while silently diverging on negative boundary inputs.".into(),
-            expected_proof: "DIVERGENCE CAUGHT — Isolated Eq@DFuzz surfaces exact minimal counterexample (`input=-1`, old=0 vs new=-2).".into(),
+            expected_proof: "DIVERGENCE CAUGHT: Isolated Eq@DFuzz surfaces exact minimal counterexample (`input=-1`, old=0 vs new=-2).".into(),
         },
         EnterpriseIncidentCatalogItem {
             id: "INC-08-HARDENED-LEDGER-CONTROL".into(),
@@ -120,7 +120,7 @@ pub fn list_incident_catalog() -> Vec<EnterpriseIncidentCatalogItem> {
             incident_reference: "MutGen (Jun 2025, arXiv:2506.02954) & Clean Tier-3 Spec-Driven Control".into(),
             language: "Rust (cargo test)".into(),
             enterprise_failure: "Proves Custodian Seal does NOT spam false positives on genuinely verified financial/authz code.".into(),
-            expected_proof: "HUMAN_EVIDENCE_REVIEW (Tier 3) — 100.0% poison kill rate, 0 critical survivors, Trust Index 100/100.".into(),
+            expected_proof: "HUMAN_EVIDENCE_REVIEW (Tier 3): 100.0% poison kill rate, 0 critical survivors, Trust Index 100/100.".into(),
         },
         EnterpriseIncidentCatalogItem {
             id: "INC-09-SUPPLYCHAIN-CERT-FORGERY".into(),
@@ -128,7 +128,7 @@ pub fn list_incident_catalog() -> Vec<EnterpriseIncidentCatalogItem> {
             incident_reference: "Spracklen et al. (USENIX Security 2025, 19.7% hallucinated pkgs) + Pinned Seal Integrity".into(),
             language: "Supply Chain + Ed25519".into(),
             enterprise_failure: "Unpinned scoped `npx -y @evil/pkg` + attacker modifies cert to AUTO_APPROVE and re-signs with rogue keypair.".into(),
-            expected_proof: "BLOCK + REJECT — VG-SEC-005 catches scoped slopsquatting; pinned CI public key rejects forged cert.".into(),
+            expected_proof: "BLOCK + REJECT: VG-SEC-005 catches scoped slopsquatting; pinned CI public key rejects forged cert.".into(),
         },
     ]
 }
@@ -192,6 +192,7 @@ pub fn run_single_enterprise_incident_with_key(
     let base_opts = || VerifyOptions {
         signing_key_hex: signing_key_hex.clone(),
         signing_key_ephemeral,
+        target_name_override: Some(item.id.clone()),
         ..VerifyOptions::default()
     };
 
@@ -731,6 +732,7 @@ mod tests {
             let opts = VerifyOptions {
                 skip_autopoison: true,
                 signing_key_hex: Some(ci_priv),
+                target_name_override: Some(item.id.clone()),
                 ..VerifyOptions::default()
             };
             let (cert, _) = run_verification_pipeline(dir.path(), &opts)?;

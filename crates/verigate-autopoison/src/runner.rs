@@ -566,7 +566,7 @@ pub fn run_autopoisoning(repo_root: &Path, config: &AutopoisonConfig) -> Result<
                     file: rec.mutant.file.clone(),
                     line: rec.mutant.line,
                     message: format!(
-                        "SURVIVING POISON ({}): `{}` -> `{}` — test suite stayed GREEN despite injected defect",
+                        "SURVIVING POISON ({}): `{}` -> `{}`: test suite stayed GREEN despite injected defect",
                         rec.mutant.poison_id,
                         rec.mutant.original_snippet,
                         rec.mutant.poisoned_snippet

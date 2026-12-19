@@ -165,8 +165,8 @@ function setTargetMode(mode) {
   $("input-repo-path").required = !isGh;
   $("input-github-url").required = isGh;
   $("target-mode-hint").textContent = isGh
-    ? "Shallow-clones any public GitHub repo, branch, or PR into a temporary directory with hooks, fsmonitor, and submodules disabled, then deletes it immediately."
-    : "Pick a configured workspace on the left or add a local folder with + Add. Runs completely offline on this machine.";
+    ? "Shallow-clones any public GitHub URL (repo, branch, or PR) into a temporary directory with hooks, fsmonitor, and submodules disabled, then deletes it immediately."
+    : "Pick a local workspace folder on the left or add one with + Add. Runs completely offline on this machine.";
 }
 
 function highlightSelectedRepo(repoPath) {
@@ -245,10 +245,14 @@ function renderSidebarRepos(workspaces) {
 async function addWorkspacePath(rawPath) {
   const path = String(rawPath || "").trim();
   if (!path) {
-    showWorkspaceMsg("Enter a local folder path or click Browse Folder.", "err");
+    showWorkspaceMsg("Enter a local folder path or click Choose Local Folder.", "err");
     return;
   }
-  showWorkspaceMsg("Validating folder...", "");
+  if (/^https?:\/\//i.test(path) || /^github:/i.test(path) || /^git@/i.test(path)) {
+    showWorkspaceMsg("That is a remote URL, not a local folder. Use the GitHub URL tab in Run Verification instead.", "err");
+    return;
+  }
+  showWorkspaceMsg("Validating local folder...", "");
   try {
     const res = await fetch("/api/workspaces", {
       method: "POST",
@@ -291,7 +295,7 @@ async function browseWorkspaceNative() {
     showWorkspaceMsg(err.message, "err");
   } finally {
     btn.disabled = false;
-    btn.textContent = "Browse Folder...";
+    btn.textContent = "Choose Local Folder...";
   }
 }
 
@@ -769,12 +773,12 @@ function renderIncidentsGrid() {
     );
     top.appendChild(meta);
     top.appendChild(el("div", "incident-title", item.title));
-    top.appendChild(el("div", "incident-ref", `${item.reference} | Expected: ${item.expected_verdict}`));
+    top.appendChild(el("div", "incident-ref", item.incident_reference || ""));
     card.appendChild(top);
 
     const evText = result
       ? `${result.hard_evidence} (${result.duration_ms} ms)`
-      : item.summary;
+      : `${item.enterprise_failure || ""} ${item.expected_proof ? `| ${item.expected_proof}` : ""}`.trim();
     card.appendChild(el("div", "incident-evidence", evText));
 
     const actions = el("div", "incident-actions");
