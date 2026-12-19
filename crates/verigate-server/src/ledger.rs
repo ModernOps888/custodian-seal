@@ -18,6 +18,8 @@ const MAX_LEDGER_LINES_RETURNED: usize = 100;
 const MAX_LEDGER_LINE_BYTES: usize = 512 * 1024;
 const MAX_LEDGER_STORED_ENTRIES: usize = 250;
 const MAX_LEDGER_FILE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_APPROVALS_STORED_ENTRIES: usize = 250;
+const MAX_APPROVALS_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DogfoodRepoSummary {
@@ -150,7 +152,48 @@ impl RunLedger {
             .with_context(|| format!("opening approvals {}", app_path.display()))?;
         writeln!(file, "{line}")?;
         file.flush()?;
+        drop(file);
+
+        // Bounded atomic rotation: cap disk growth to MAX_APPROVALS_STORED_ENTRIES / 4 MiB
+        if let Ok(meta) = fs::metadata(&app_path) {
+            if meta.len() > MAX_APPROVALS_FILE_BYTES {
+                let _ = Self::rotate_jsonl_locked(
+                    &app_path,
+                    MAX_APPROVALS_STORED_ENTRIES,
+                );
+            }
+        }
         Ok(record)
+    }
+
+    fn rotate_jsonl_locked(target_path: &Path, max_entries: usize) -> Result<()> {
+        let file = fs::File::open(target_path)?;
+        let reader = BufReader::new(file);
+        let mut lines: Vec<String> = reader
+            .lines()
+            .map_while(Result::ok)
+            .filter(|l| !l.trim().is_empty() && l.len() <= MAX_LEDGER_LINE_BYTES)
+            .collect();
+        if lines.len() > max_entries {
+            let keep_from = lines.len() - max_entries;
+            lines = lines.split_off(keep_from);
+        }
+        let parent = target_path
+            .parent()
+            .ok_or_else(|| anyhow!("jsonl path has no parent directory"))?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o600));
+        }
+        for l in &lines {
+            writeln!(tmp, "{l}")?;
+        }
+        tmp.as_file().flush()?;
+        tmp.persist(target_path)
+            .map_err(|e| anyhow!("atomic jsonl rotation failed: {}", e.error))?;
+        Ok(())
     }
 
     pub fn list_approvals(&self, limit: usize) -> Vec<ApprovalRecord> {
@@ -264,34 +307,7 @@ impl RunLedger {
     }
 
     fn rotate_locked(&self) -> Result<()> {
-        let file = fs::File::open(&self.path)?;
-        let reader = BufReader::new(file);
-        let mut lines: Vec<String> = reader
-            .lines()
-            .map_while(Result::ok)
-            .filter(|l| !l.trim().is_empty() && l.len() <= MAX_LEDGER_LINE_BYTES)
-            .collect();
-        if lines.len() > MAX_LEDGER_STORED_ENTRIES {
-            let keep_from = lines.len() - MAX_LEDGER_STORED_ENTRIES;
-            lines = lines.split_off(keep_from);
-        }
-        let parent = self
-            .path
-            .parent()
-            .ok_or_else(|| anyhow!("ledger path has no parent directory"))?;
-        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o600));
-        }
-        for l in &lines {
-            writeln!(tmp, "{l}")?;
-        }
-        tmp.as_file().flush()?;
-        tmp.persist(&self.path)
-            .map_err(|e| anyhow!("atomic ledger rotation failed: {}", e.error))?;
-        Ok(())
+        Self::rotate_jsonl_locked(&self.path, MAX_LEDGER_STORED_ENTRIES)
     }
 
     pub fn list_recent(&self, limit: usize) -> Vec<LedgerEntry> {
@@ -538,5 +554,27 @@ mod tests {
         assert_eq!(m.ast_stillborn_rate_pct, 20.0);
         assert_eq!(m.pinned_cert_ratio_pct, 100.0);
         assert_eq!(m.strong_sandbox_ratio_pct, 100.0);
+    }
+
+    #[test]
+    fn approvals_jsonl_atomic_rotation_preserves_newest_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = RunLedger::new(dir.path().join("ledger.jsonl"));
+        let app_path = ledger.approvals_path();
+        let mut raw = String::new();
+        for i in 0..10 {
+            raw.push_str(&format!("{{\"idx\":{i}}}\n"));
+        }
+        fs::write(&app_path, raw).unwrap();
+
+        RunLedger::rotate_jsonl_locked(&app_path, 4).unwrap();
+        let kept: Vec<String> = fs::read_to_string(&app_path)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(kept.len(), 4);
+        assert_eq!(kept[0], "{\"idx\":6}");
+        assert_eq!(kept[3], "{\"idx\":9}");
     }
 }
