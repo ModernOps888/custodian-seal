@@ -1,0 +1,25 @@
+[package]
+name = "verigate-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Custodian Seal core verification engine: shared multi-line language lexer, unified RepoWalker, risk-tier routing, SPINE framing/Trojan-Source sanitizer, static/vacuity auditor, Claim->Obligation->Evidence DAG, Escalation Channel, and pinned-key Ed25519/SARIF certificate engine."
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+rand.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+uuid.workspace = true
+zeroize.workspace = true

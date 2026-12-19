@@ -1,0 +1,20 @@
+[package]
+name = "verigate-autopoison"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Custodian Seal Polyglot Code & Oracle Autopoisoning Engine: diff-scoped AST + AI sleeper-bug injectors and parallel per-worker hermetic execution."
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+regex.workspace = true
+serde.workspace = true
+tempfile.workspace = true
+verigate-core.workspace = true
+verigate-sandbox.workspace = true

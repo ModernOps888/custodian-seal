@@ -1,0 +1,95 @@
+name: 'Custodian Seal — AI Code Verification Gate'
+description: 'Hermetic anti-cheat sandbox, SPINE framing/Trojan-Source sanitizer, polyglot Code & Oracle Autopoisoning, and Ed25519/SARIF proof-carrying PR certificate.'
+inputs:
+  repo-path:
+    description: 'Repository path to verify'
+    required: false
+    default: '.'
+  max-poisons:
+    description: 'Maximum diff-scoped poison mutants to execute (1-256)'
+    required: false
+    default: '24'
+  spec-file:
+    description: 'Optional spec markdown file for spec-blind Claim->Obligation DAG'
+    required: false
+    default: ''
+  diff-file:
+    description: 'Optional unified git diff file for partial line-scoped autopoisoning'
+    required: false
+    default: ''
+  test-cmd:
+    description: 'Optional explicit test runner command override'
+    required: false
+    default: ''
+  backend:
+    description: 'Sandbox backend: process (default for CI runners), auto, docker, or void'
+    required: false
+    default: 'process'
+  sarif-out:
+    description: 'SARIF output path (defaults to $RUNNER_TEMP/custodian-seal.sarif)'
+    required: false
+    default: ''
+  cert-out:
+    description: 'Signed Ed25519 certificate JSON output path (defaults to $RUNNER_TEMP/custodian-seal-cert.json)'
+    required: false
+    default: ''
+outputs:
+  cert-path:
+    description: 'Path to the emitted Ed25519 signed verification certificate JSON'
+    value: ${{ steps.gate.outputs.cert-path }}
+  sarif-path:
+    description: 'Path to the emitted SARIF 2.1.0 report'
+    value: ${{ steps.gate.outputs.sarif-path }}
+runs:
+  using: 'composite'
+  steps:
+    - name: Build Custodian Seal from action repository (scrubbed build env, isolated from untrusted PR)
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        env -u RUSTFLAGS -u RUSTC_WRAPPER -u CARGO_BUILD_RUSTC_WRAPPER -u CARGO_TARGET_DIR \
+          cargo build --release --locked --bin custodian
+    - id: gate
+      name: Run Custodian Seal Verification Gate
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        INPUT_REPO_PATH: ${{ inputs.repo-path }}
+        INPUT_MAX_POISONS: ${{ inputs.max-poisons }}
+        INPUT_SPEC_FILE: ${{ inputs.spec-file }}
+        INPUT_DIFF_FILE: ${{ inputs.diff-file }}
+        INPUT_TEST_CMD: ${{ inputs.test-cmd }}
+        INPUT_BACKEND: ${{ inputs.backend }}
+        INPUT_SARIF_OUT: ${{ inputs.sarif-out }}
+        INPUT_CERT_OUT: ${{ inputs.cert-out }}
+      run: |
+        set -euo pipefail
+        if ! [[ "$INPUT_MAX_POISONS" =~ ^[0-9]+$ ]] || (( INPUT_MAX_POISONS < 1 || INPUT_MAX_POISONS > 256 )); then
+          echo "::error::max-poisons must be an integer between 1 and 256"
+          exit 2
+        fi
+        OUT_DIR="${RUNNER_TEMP:-/tmp}"
+        CERT_OUT="${INPUT_CERT_OUT:-$OUT_DIR/custodian-seal-cert.json}"
+        SARIF_OUT="${INPUT_SARIF_OUT:-$OUT_DIR/custodian-seal.sarif}"
+        echo "cert-path=$CERT_OUT" >> "$GITHUB_OUTPUT"
+        echo "sarif-path=$SARIF_OUT" >> "$GITHUB_OUTPUT"
+        ARGS=(
+          verify
+          --backend "$INPUT_BACKEND"
+          --max-poisons "$INPUT_MAX_POISONS"
+          --cert-out "$CERT_OUT"
+          --sarif-out "$SARIF_OUT"
+          --format markdown
+        )
+        if [[ -n "$INPUT_SPEC_FILE" ]]; then
+          ARGS+=(--spec-file "$INPUT_SPEC_FILE")
+        fi
+        if [[ -n "$INPUT_DIFF_FILE" ]]; then
+          ARGS+=(--diff-file "$INPUT_DIFF_FILE")
+        fi
+        if [[ -n "$INPUT_TEST_CMD" ]]; then
+          ARGS+=(--test-cmd "$INPUT_TEST_CMD")
+        fi
+        ARGS+=(-- "$INPUT_REPO_PATH")
+        "$ACTION_PATH/target/release/custodian" "${ARGS[@]}"

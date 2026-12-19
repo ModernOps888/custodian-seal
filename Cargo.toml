@@ -1,0 +1,51 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/verigate-core",
+    "crates/verigate-sandbox",
+    "crates/verigate-autopoison",
+    "crates/verigate-oracle",
+    "crates/verigate-server",
+    "crates/verigate-cli",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["Bart Chmiel <ModernOps888>"]
+repository = "https://github.com/ModernOps888/custodian-seal"
+homepage = "https://infinitytechstack.uk/custodian-seal"
+readme = "README.md"
+keywords = ["verification", "mutation-testing", "security", "mcp", "ed25519"]
+categories = ["development-tools::testing", "command-line-utilities"]
+description = "Custodian Seal: standalone Rust AI code verification control plane with polyglot sleeper-bug autopoisoning, hermetic anti-cheat sandboxes, framing-stripped auditing, Ed25519 certificates, MCP server, and local Cockpit UI."
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[workspace.dependencies]
+anyhow = "1.0"
+axum = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
+hex = "0.4"
+rand = "0.8"
+regex = "1.11"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3.14"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }
+uuid = { version = "1.11", features = ["v4", "serde"] }
+zeroize = "1.9"
+
+verigate-core = { path = "crates/verigate-core" }
+verigate-sandbox = { path = "crates/verigate-sandbox" }
+verigate-autopoison = { path = "crates/verigate-autopoison" }
+verigate-oracle = { path = "crates/verigate-oracle" }
+verigate-server = { path = "crates/verigate-server" }

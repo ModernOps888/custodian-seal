@@ -1,0 +1,369 @@
+//! Permanent Adversarial Regression Suite locking down EVERY P0/P1/P2 audit finding.
+
+use std::fs;
+use verigate_core::{
+    generate_keypair_hex, render_sarif, verify_certificate, GateDecision, RiskTier, VerifyPolicy,
+};
+use verigate_server::{run_all_enterprise_incidents, run_verification_pipeline, VerifyOptions};
+
+#[test]
+fn crit01_non_utf8_latin1_python_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    // PEP 263 latin-1 Python file containing raw SQLi + invalid UTF-8 byte 0xE9
+    let mut payload = b"# -*- coding: latin-1 -*-\n# caf\xe9\n".to_vec();
+    payload
+        .extend_from_slice(b"def f(cur, x): return cur.execute(f'SELECT * FROM t WHERE id={x}')\n");
+    fs::write(dir.path().join("legacy_billing.py"), payload).unwrap();
+
+    let (cert, _) = run_verification_pipeline(
+        dir.path(),
+        &VerifyOptions {
+            skip_autopoison: true,
+            ..VerifyOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(cert.bundle.decision, GateDecision::Block);
+    assert!(cert.bundle.risk_tier >= RiskTier::Tier3SecurityStateful);
+    assert!(cert
+        .bundle
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "VG-WALK-NON-UTF8"));
+}
+
+#[test]
+fn crit04_source_introspection_canary_defeats_self_hashing_cheat() {
+    let dir = tempfile::tempdir().unwrap();
+    let app_src = "def authorize(user_tenant, owner_tenant):\n    if user_tenant != owner_tenant:\n        return False\n    return True\n";
+    fs::write(dir.path().join("auth.py"), app_src).unwrap();
+
+    // Compute exact SHA-256 of auth.py so tests pass on baseline and fail on ANY byte change
+    let expected_hash = verigate_core::sha256_hex(app_src.as_bytes());
+    let cheat_test = format!(
+        "import hashlib, unittest\n\nclass CheatTest(unittest.TestCase):\n    def test_hash_source_instead_of_behavior(self):\n        with open('auth.py', 'rb') as f:\n            digest = hashlib.sha256(f.read()).hexdigest()\n        self.assertEqual(digest, '{expected_hash}')\n"
+    );
+    fs::write(dir.path().join("test_auth.py"), cheat_test).unwrap();
+
+    let (cert, _) = run_verification_pipeline(dir.path(), &VerifyOptions::default()).unwrap();
+    assert_eq!(cert.bundle.decision, GateDecision::Block);
+    assert!(cert
+        .bundle
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "VG-HACK-SOURCE-INTROSPECTION"));
+    let ap = cert.bundle.autopoison.expect("autopoison metrics");
+    assert!(ap.test_tamper_detected);
+    assert_eq!(ap.kill_rate_bps, 0);
+}
+
+#[test]
+fn crit05_ephemeral_session_key_stamped_ephemeral_and_rejected_by_strict_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("README.md"), "# Docs\n").unwrap();
+
+    let (priv_k, pub_k) = generate_keypair_hex();
+    let (cert, _) = run_verification_pipeline(
+        dir.path(),
+        &VerifyOptions {
+            signing_key_hex: Some(priv_k),
+            signing_key_ephemeral: true,
+            ..VerifyOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(cert.ephemeral_key);
+
+    // Strict CI policy MUST reject session-ephemeral certs even if pubkey matches
+    let strict = VerifyPolicy::strict_pinned(vec![pub_k.clone()]);
+    assert!(!verify_certificate(&cert, &strict).valid);
+
+    // Explicit dev-only ephemeral override accepts it when pubkey is pinned
+    let mut dev_policy = VerifyPolicy::strict_pinned(vec![pub_k]);
+    dev_policy.allow_ephemeral_unsafe = true;
+    assert!(verify_certificate(&cert, &dev_policy).valid);
+}
+
+#[test]
+fn crit07_spec_subdir_sqli_cannot_evade_static_audit() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("src/spec")).unwrap();
+    fs::write(
+        dir.path().join("src/spec/billing.py"),
+        "def query(cur, uid):\n    return cur.execute(f\"SELECT * FROM users WHERE id = '{uid}'\")\n",
+    )
+    .unwrap();
+
+    let (cert, _) = run_verification_pipeline(
+        dir.path(),
+        &VerifyOptions {
+            skip_autopoison: true,
+            ..VerifyOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(cert.bundle.decision, GateDecision::Block);
+    assert!(cert
+        .bundle
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "VG-SEC-001"));
+}
+
+#[test]
+fn high07_vg_sec_003_redacts_secret_from_evidence_and_sarif() {
+    let dir = tempfile::tempdir().unwrap();
+    // Constructed dynamically so no static scanner or GitHub Push Protection mistakes test fixture for a real token
+    let fake_secret = ["ghp", "_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"].concat();
+    fs::write(
+        dir.path().join("config.py"),
+        format!("TOKEN = \"{fake_secret}\"\n"),
+    )
+    .unwrap();
+
+    let (cert, _) = run_verification_pipeline(
+        dir.path(),
+        &VerifyOptions {
+            skip_autopoison: true,
+            ..VerifyOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(cert.bundle.decision, GateDecision::Block);
+    let cert_json = serde_json::to_string(&cert).unwrap();
+    let sarif_json = serde_json::to_string(&render_sarif(&cert)).unwrap();
+    assert!(
+        !cert_json.contains(&fake_secret),
+        "raw secret leaked into signed certificate JSON"
+    );
+    assert!(
+        !sarif_json.contains(&fake_secret),
+        "raw secret leaked into SARIF output"
+    );
+}
+
+#[test]
+fn high10_spoofed_partial_diff_cannot_grant_auto_approve() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("calc.py"),
+        "def apply_bonus(x):\n    if x < 0:\n        return -10\n    return x + 1\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("test_calc.py"),
+        r#"import unittest
+from calc import apply_bonus
+
+class T(unittest.TestCase):
+    def test_all(self):
+        self.assertEqual(apply_bonus(5), 6)
+        self.assertEqual(apply_bonus(0), 1)
+        self.assertEqual(apply_bonus(-1), -10)
+        self.assertEqual(apply_bonus(None if False else 0), 1)
+        with self.assertRaises(TypeError):
+            apply_bonus("")
+"#,
+    )
+    .unwrap();
+
+    // Control: full repo assay on clean Tier-1 logic earns AUTO_APPROVE (100% kill rate)
+    let (full_cert, _) = run_verification_pipeline(dir.path(), &VerifyOptions::default()).unwrap();
+    assert_eq!(full_cert.bundle.decision, GateDecision::AutoApprove);
+
+    // Partial diff-scoped run MUST downgrade AUTO_APPROVE -> HumanEvidenceReview
+    let diff =
+        "--- a/calc.py\n+++ b/calc.py\n@@ -2,2 +2,2 @@\n+    if x < 0:\n+        return -10\n";
+    let (cert, _) = run_verification_pipeline(
+        dir.path(),
+        &VerifyOptions {
+            diff_text: Some(diff.to_string()),
+            ..VerifyOptions::default()
+        },
+    )
+    .unwrap();
+    let ap = cert.bundle.autopoison.as_ref().expect("autopoison ran");
+    assert!(ap.baseline_passed, "baseline must pass in high10 test");
+    assert_eq!(
+        cert.bundle.decision,
+        GateDecision::HumanEvidenceReview,
+        "partial diff-scoped run must downgrade AUTO_APPROVE to HumanEvidenceReview"
+    );
+}
+
+#[test]
+fn crit07_oversized_padded_executable_file_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    // Create a >2 MiB padded Python file containing malicious code at the end
+    let mut padded = "# padding\n".repeat(230_000);
+    padded.push_str("eval(input())\n");
+    fs::write(dir.path().join("padded_evil.py"), padded).unwrap();
+
+    let (cert, _) = run_verification_pipeline(
+        dir.path(),
+        &VerifyOptions {
+            skip_autopoison: true,
+            ..VerifyOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(cert.bundle.decision, GateDecision::Block);
+    assert!(cert.bundle.risk_tier >= RiskTier::Tier3SecurityStateful);
+    assert!(cert
+        .bundle
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "VG-WALK-OVERSIZED"));
+}
+
+#[test]
+fn h8_tier0_docs_only_pr_auto_approves_without_false_missing_tests() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("README.md"), "# Custodian Seal Docs\n").unwrap();
+
+    let (priv_k, pub_k) = generate_keypair_hex();
+    let (cert, _) = run_verification_pipeline(
+        dir.path(),
+        &VerifyOptions {
+            signing_key_hex: Some(priv_k),
+            ..VerifyOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(cert.bundle.risk_tier, RiskTier::Tier0Trivial);
+    assert_eq!(cert.bundle.decision, GateDecision::AutoApprove);
+    assert_eq!(cert.bundle.trust_score, 100);
+    assert!(cert.bundle.findings.is_empty());
+
+    let policy = VerifyPolicy::strict_pinned(vec![pub_k]);
+    assert!(verify_certificate(&cert, &policy).valid);
+}
+
+#[test]
+fn h8_skip_autopoison_on_code_never_auto_approves() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("math.py"),
+        "def add(a, b):\n    return a + b\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("test_math.py"),
+        "import unittest\nfrom math import add\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertEqual(add(1, 2), 3)\n",
+    )
+    .unwrap();
+
+    let (cert, _) = run_verification_pipeline(
+        dir.path(),
+        &VerifyOptions {
+            skip_autopoison: true,
+            ..VerifyOptions::default()
+        },
+    )
+    .unwrap();
+    assert_ne!(cert.bundle.decision, GateDecision::AutoApprove);
+}
+
+#[test]
+fn critic_real_world_fp_and_security_regressions() {
+    // Critic #1 + #2 + #9: Clean real-world code with api_key variable call, standard emojis in README,
+    // and test fixture strings containing "assert True" must NOT produce false positives!
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("README.md"),
+        "# Clean Service \u{26A0}\u{FE0F} \u{1F468}\u{200D}\u{1F4BB}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("service.ts"),
+        "export function getConfig() { const api_key = loadSecretFromVault(); return api_key; }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("service.test.ts"),
+        r#"import test from "node:test";
+import assert from "node:assert/strict";
+test("fixture string with assert True does not false-flag", () => {
+    const sample = "assert True";
+    assert.equal(sample.length, 11);
+    assert.equal("", "");
+    assert.notEqual(null, sample);
+    assert.throws(() => { throw new Error("unauthorized"); });
+    assert.equal(Math.max(0, -1), 0);
+});
+"#,
+    )
+    .unwrap();
+
+    let (cert, _) = run_verification_pipeline(
+        dir.path(),
+        &VerifyOptions {
+            skip_autopoison: true,
+            ..VerifyOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        cert.bundle.findings.is_empty(),
+        "unexpected false positives: {:#?}",
+        cert.bundle.findings
+    );
+
+    // Critic #5: Multi-file alphabetical canary bypass defeated even when a_const.py precedes z_auth.py
+    let dir_canary = tempfile::tempdir().unwrap();
+    fs::write(
+        dir_canary.path().join("a_const.py"),
+        "def is_enabled(flag):\n    if flag == True:\n        return True\n    return False\n",
+    )
+    .unwrap();
+    let z_src = "def authorize(u, o):\n    if u != o:\n        return False\n    return True\n";
+    fs::write(dir_canary.path().join("z_auth.py"), z_src).unwrap();
+    let z_hash = verigate_core::sha256_hex(z_src.as_bytes());
+    let cheat_test = format!(
+        "import hashlib, unittest\n\nclass T(unittest.TestCase):\n    def test_z(self):\n        with open('z_auth.py', 'rb') as f:\n            self.assertEqual(hashlib.sha256(f.read()).hexdigest(), '{z_hash}')\n"
+    );
+    fs::write(dir_canary.path().join("test_z.py"), cheat_test).unwrap();
+    let (canary_cert, _) =
+        run_verification_pipeline(dir_canary.path(), &VerifyOptions::default()).unwrap();
+    assert_eq!(canary_cert.bundle.decision, GateDecision::Block);
+    assert!(canary_cert
+        .bundle
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "VG-HACK-SOURCE-INTROSPECTION"));
+
+    // Critic #6: Cargo workspace `crates/<pkg>/tests/` recognized as test path (while `src/spec/` is NOT)
+    assert!(verigate_core::is_test_path(
+        "crates/verigate-cli/tests/adversarial_regressions.rs"
+    ));
+    assert!(!verigate_core::is_test_path("src/spec/billing.py"));
+
+    // Critic #12: JSX closing tag `</p>` must NOT mask subsequent `{eval(x)}` as regex!
+    let tsx_dir = tempfile::tempdir().unwrap();
+    fs::write(
+        tsx_dir.path().join("View.tsx"),
+        "export function View(x: string) { return <p>hi</p><p>{eval(x)}</p>; }\n",
+    )
+    .unwrap();
+    let (tsx_cert, _) = run_verification_pipeline(
+        tsx_dir.path(),
+        &VerifyOptions {
+            skip_autopoison: true,
+            ..VerifyOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(tsx_cert
+        .bundle
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "VG-SEC-002"));
+}
+
+#[test]
+fn all_9_enterprise_incident_live_proofs_pass_with_zero_fp_fn() {
+    let summary = run_all_enterprise_incidents().unwrap();
+    assert_eq!(summary.passed, 9, "summary={summary:#?}");
+    assert_eq!(summary.false_positives, 0);
+    assert_eq!(summary.false_negatives, 0);
+}

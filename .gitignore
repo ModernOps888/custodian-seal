@@ -1,0 +1,24 @@
+# Rust build outputs
+/target
+**/*.rs.bk
+
+# Secrets, private signing keys, and generated local artifacts
+*.key
+*.pem
+*.p12
+.env
+.env.*
+custodian-seal-cert.json
+custodian-seal.sarif
+*.sarif
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Uncompiled legacy v0.1 drafts retained locally only (excluded from public repo)
+crates/verigate-autopoison/src/lexer.rs
+crates/verigate-cli/src/orchestrator.rs
+crates/verigate-cli/src/bench.rs

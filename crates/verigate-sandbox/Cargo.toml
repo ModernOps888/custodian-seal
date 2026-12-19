@@ -1,0 +1,22 @@
+[package]
+name = "verigate-sandbox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Custodian Seal hermetic anti-cheat sandbox: strict env allowlist, symlink-safe per-run ephemeral workspaces, concurrent bounded pipe draining, hardened Docker / Void Win32 / Process execution."
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+uuid.workspace = true
+verigate-core.workspace = true
