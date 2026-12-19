@@ -53,7 +53,7 @@ fn weak_only_assert_re() -> &'static Regex {
 fn strong_assert_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:assertEqual|assertNotEqual|assertFalse|assertIn|assertNotIn|assertAlmostEqual|assertGreater|assertLess|\bassert\s+.+(?:==|!=|<=|>=|<|>)|assert\.equal\s*\(|assert\.deepEqual\s*\(|assert\.ok\s*\(|strictEqual|deepStrictEqual|toEqual|toStrictEqual|toContain|toBe\(|assert_eq!|assert_ne!|assert!\s*\()")
+        Regex::new(r"(?i)(?:assertEqual|assertNotEqual|assertFalse|assertIn|assertNotIn|assertAlmostEqual|assertGreater|assertLess|\bassert\s+.+(?:==|!=|<=|>=|<|>)|assert\.equal\s*\(|assert\.deepEqual\s*\(|assert\.ok\s*\(|strictEqual|deepStrictEqual|toEqual|toStrictEqual|toContain|toBe\(|assert_eq!|assert_ne!|assert!\s*\(|\bt\.(?:Error|Errorf|Fatal|Fatalf)\s*\(|\brequire\.(?:Equal|NotEqual|NoError|Error|True|False)\s*\()")
             .expect("valid strong assert regex")
     })
 }
@@ -69,14 +69,14 @@ fn rust_cfg_test_attr_re() -> &'static Regex {
 fn error_assert_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:assertRaises|pytest\.raises|assert\.throws|assert\.rejects|toThrow|rejects\.|\.is_err\s*\(\)|matches!\s*\([^,]+,\s*Err|\bErr\s*\(|#\[\s*should_panic)")
+        Regex::new(r"(?i)(?:assertRaises|pytest\.raises|assert\.throws|assert\.rejects|toThrow|rejects\.|\.is_err\s*\(\)|matches!\s*\([^,]+,\s*Err|\bErr\s*\(|#\[\s*should_panic|\berr\s*==\s*nil|\berr\s*!=\s*nil|\brequire\.Error\s*\()")
             .expect("valid error assert regex")
     })
 }
 
 fn null_none_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\b(?:None|null|undefined)\b").expect("valid null regex"))
+    RE.get_or_init(|| Regex::new(r"\b(?:None|null|undefined|nil)\b").expect("valid null regex"))
 }
 
 fn empty_input_re() -> &'static Regex {
@@ -798,6 +798,7 @@ mod tests {
             error_poisons_killed: 0,
             tautological_oracle_suspected: false,
             sandbox_backend: "test".into(),
+            isolation_grade: "BASIC_ENV_STRIPPED_PROCESS".into(),
             stripped_secret_entries: 0,
             poison_ledger: vec![],
         };

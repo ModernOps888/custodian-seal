@@ -25,6 +25,7 @@ pub enum LexLanguage {
     TypeScript,
     JavaScript,
     Rust,
+    Go,
     Lean,
     Coq,
     Dafny,
@@ -38,6 +39,7 @@ impl LexLanguage {
             Language::TypeScript => Self::TypeScript,
             Language::JavaScript => Self::JavaScript,
             Language::Rust => Self::Rust,
+            Language::Go => Self::Go,
         }
     }
 
@@ -52,6 +54,7 @@ impl LexLanguage {
             "ts" | "tsx" | "mts" | "cts" => Self::TypeScript,
             "js" | "jsx" | "mjs" | "cjs" => Self::JavaScript,
             "rs" => Self::Rust,
+            "go" => Self::Go,
             "lean" => Self::Lean,
             "v" => Self::Coq,
             "dfy" => Self::Dafny,
@@ -92,6 +95,7 @@ pub fn classify_bytes_checked(source: &str, lang: LexLanguage) -> (Vec<ByteKind>
         LexLanguage::Python => lex_python(bytes, &mut mask),
         LexLanguage::TypeScript | LexLanguage::JavaScript => lex_js_ts(bytes, &mut mask),
         LexLanguage::Rust => lex_rust(bytes, &mut mask),
+        LexLanguage::Go => lex_go(bytes, &mut mask),
         LexLanguage::Lean => lex_lean(bytes, &mut mask),
         LexLanguage::Coq => lex_coq(bytes, &mut mask),
         LexLanguage::Dafny => lex_dafny(bytes, &mut mask),
@@ -906,6 +910,97 @@ fn lex_dafny(bytes: &[u8], mask: &mut [ByteKind]) -> bool {
                 continue;
             }
         }
+        if bytes[i] == b'"' {
+            mask[i] = ByteKind::StringLiteral;
+            i += 1;
+            let mut closed = false;
+            while i < n {
+                mask[i] = ByteKind::StringLiteral;
+                if bytes[i] == b'\\' && i + 1 < n {
+                    mask[i + 1] = ByteKind::StringLiteral;
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                unterminated = true;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    unterminated
+}
+
+fn lex_go(bytes: &[u8], mask: &mut [ByteKind]) -> bool {
+    let n = bytes.len();
+    let mut i = 0;
+    let mut unterminated = false;
+
+    while i < n {
+        if bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
+            while i < n && bytes[i] != b'\n' {
+                mask[i] = ByteKind::Comment;
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            mask[i] = ByteKind::Comment;
+            mask[i + 1] = ByteKind::Comment;
+            i += 2;
+            let mut closed = false;
+            while i < n {
+                mask[i] = ByteKind::Comment;
+                if bytes[i] == b'*' && i + 1 < n && bytes[i + 1] == b'/' {
+                    mask[i + 1] = ByteKind::Comment;
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                unterminated = true;
+            }
+            continue;
+        }
+        // Go raw string literal (`...`, no backslash escapes)
+        if bytes[i] == b'`' {
+            mask[i] = ByteKind::StringLiteral;
+            i += 1;
+            let mut closed = false;
+            while i < n {
+                mask[i] = ByteKind::StringLiteral;
+                if bytes[i] == b'`' {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                unterminated = true;
+            }
+            continue;
+        }
+        // Go rune literal ('a', '\'', '\u0041')
+        if bytes[i] == b'\'' {
+            if let Some(end) = match_char_literal(bytes, i) {
+                for slot in &mut mask[i..end] {
+                    *slot = ByteKind::StringLiteral;
+                }
+                i = end;
+                continue;
+            }
+        }
+        // Go interpreted string literal ("...")
         if bytes[i] == b'"' {
             mask[i] = ByteKind::StringLiteral;
             i += 1;

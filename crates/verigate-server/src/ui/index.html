@@ -155,6 +155,7 @@
             <div class="export-group" id="export-group" hidden>
               <button type="button" class="btn-ghost" id="btn-copy-md">Copy Markdown Packet</button>
               <button type="button" class="btn-ghost" id="btn-download-cert">Download Signed Cert JSON</button>
+              <button type="button" class="btn-ghost" id="btn-download-dsse">Download in-toto DSSE</button>
               <button type="button" class="btn-ghost" id="btn-download-sarif">Download SARIF</button>
               <button type="button" class="btn-ghost" id="btn-open-in-verifier">Verify Seal →</button>
             </div>
@@ -253,6 +254,13 @@
           </div>
           <button class="btn-secondary" id="btn-refresh-ledger">Refresh Ledger</button>
         </div>
+        <div class="scorecard-strip" id="metrics-scorecard">
+          <div class="score-tile"><span class="score-label">REAL IDE / CLI RUNS</span><strong class="score-val" id="sc-runs">--</strong><span class="score-sub" id="sc-runs-sub">Excludes benchmark runs</span></div>
+          <div class="score-tile"><span class="score-label">REAL DEFECTS CAUGHT</span><strong class="score-val" id="sc-catches">--</strong><span class="score-sub" id="sc-catches-sub">Poisons, oracle, secrets</span></div>
+          <div class="score-tile"><span class="score-label">TRUE ASSERTION KILL RATE</span><strong class="score-val" id="sc-kill">--</strong><span class="score-sub" id="sc-kill-sub">Excludes stillborn mutants</span></div>
+          <div class="score-tile"><span class="score-label">AST STILLBORN RATE</span><strong class="score-val" id="sc-stillborn">--</strong><span class="score-sub" id="sc-stillborn-sub">Tree-sitter syntax pre-filtered</span></div>
+          <div class="score-tile"><span class="score-label">PINNED / STRONG SANDBOX</span><strong class="score-val" id="sc-integrity">--</strong><span class="score-sub" id="sc-integrity-sub">Ed25519 + isolation ratio</span></div>
+        </div>
         <div class="table-wrap">
           <table class="data-table">
             <thead>
@@ -290,8 +298,8 @@
             <input type="text" id="seal-pubkey-input" class="mono" />
           </label>
           <label class="field">
-            <span>Signed Certificate JSON</span>
-            <textarea id="seal-json-input" rows="10" class="mono" placeholder="Paste SignedVerificationCertificate JSON here or click 'Verify Seal ->' from the Workbench..."></textarea>
+            <span>Signed Certificate JSON or Standard in-toto v1 DSSE Envelope</span>
+            <textarea id="seal-json-input" rows="10" class="mono" placeholder="Paste SignedVerificationCertificate or in-toto DSSE JSON here, or click 'Verify Seal ->' from the Workbench..."></textarea>
           </label>
           <label class="field checkbox-field">
             <input type="checkbox" id="seal-allow-ephemeral" />

@@ -12,7 +12,7 @@ use verigate_autopoison::{parse_unified_diff, run_autopoisoning, AutopoisonConfi
 use verigate_core::{
     build_escalation_ticket, derive_public_key_hex, generate_keypair_hex,
     render_markdown_evidence_packet, render_sarif, render_text_summary, sanitize_pr_metadata,
-    verify_certificate, EscalationKind, GateDecision, SignedVerificationCertificate, VerifyPolicy,
+    sign_dsse_in_toto, verify_any_certificate_json, EscalationKind, GateDecision, VerifyPolicy,
 };
 use verigate_oracle::run_differential_fuzz;
 use verigate_sandbox::{SandboxBackend, SandboxConfig};
@@ -92,6 +92,9 @@ enum Commands {
         format: OutputFormat,
         #[arg(long)]
         cert_out: Option<PathBuf>,
+        /// Optional path to export standard in-toto Statement v1 DSSE PAE Ed25519 envelope
+        #[arg(long)]
+        dsse_out: Option<PathBuf>,
         #[arg(long)]
         sarif_out: Option<PathBuf>,
         #[arg(long)]
@@ -108,6 +111,9 @@ enum Commands {
         skip_autopoison: bool,
         #[arg(long, value_enum, default_value_t = BackendArg::Auto)]
         backend: BackendArg,
+        /// Fail closed if only basic Process fallback is available (require Docker or Win32 Void)
+        #[arg(long)]
+        require_strong_sandbox: bool,
         #[arg(long, default_value_t = 25_000)]
         timeout_ms: u64,
         /// Optional path to a file containing a 64-char hex Ed25519 signing key
@@ -130,6 +136,9 @@ enum Commands {
         timeout_ms: u64,
         #[arg(long, value_enum, default_value_t = BackendArg::Auto)]
         backend: BackendArg,
+        /// Fail closed if only basic Process fallback is available
+        #[arg(long)]
+        require_strong_sandbox: bool,
     },
     /// Strip PR framing bias, authority intimidation, and invisible Unicode/bidi smuggling
     Sanitize { file: PathBuf },
@@ -213,6 +222,11 @@ enum Commands {
     /// Execute all 9 live 2025-2026 Enterprise Incident Proofs (alias: bench)
     #[command(alias = "bench")]
     Incidents {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Display longitudinal dogfood verification metrics computed from local ledger.jsonl
+    Metrics {
         #[arg(long)]
         json: bool,
     },
@@ -340,6 +354,7 @@ fn run() -> Result<ExitCode> {
             repo,
             format,
             cert_out,
+            dsse_out,
             sarif_out,
             diff_file,
             pr_metadata_file,
@@ -348,6 +363,7 @@ fn run() -> Result<ExitCode> {
             max_poisons,
             skip_autopoison,
             backend,
+            require_strong_sandbox,
             timeout_ms,
             signing_key_file,
             fail_on_block,
@@ -363,8 +379,9 @@ fn run() -> Result<ExitCode> {
                 spec_text: spec_file.as_deref().map(read_bounded_file).transpose()?,
                 max_poisons,
                 skip_autopoison,
-                signing_key_hex,
+                signing_key_hex: signing_key_hex.clone(),
                 sandbox_backend: backend.to_option(),
+                require_strong_sandbox,
                 timeout_ms,
                 ..VerifyOptions::default()
             };
@@ -373,6 +390,14 @@ fn run() -> Result<ExitCode> {
 
             if let Some(p) = cert_out {
                 let bytes = serde_json::to_string_pretty(&cert)?;
+                write_artifact_nofollow(&p, bytes.as_bytes())?;
+            }
+            if let Some(p) = dsse_out {
+                let dsse = sign_dsse_in_toto(
+                    &cert.bundle,
+                    signing_key_hex.as_deref().map(|s| s.as_str()),
+                )?;
+                let bytes = serde_json::to_string_pretty(&dsse)?;
                 write_artifact_nofollow(&p, bytes.as_bytes())?;
             }
             if let Some(p) = sarif_out {
@@ -401,6 +426,7 @@ fn run() -> Result<ExitCode> {
             max_poisons,
             timeout_ms,
             backend,
+            require_strong_sandbox,
         } => {
             let diff_lines = diff_file
                 .as_deref()
@@ -410,6 +436,9 @@ fn run() -> Result<ExitCode> {
             let mut sb = SandboxConfig::default();
             if let Some(b) = backend.to_option() {
                 sb.backend = b;
+            }
+            if require_strong_sandbox {
+                sb.require_strong_sandbox = true;
             }
             sb.timeout_ms = timeout_ms;
             let cfg = AutopoisonConfig {
@@ -466,7 +495,6 @@ fn run() -> Result<ExitCode> {
             allow_unpinned_self_signed_unsafe,
         } => {
             let raw = read_bounded_file(&cert_file)?;
-            let cert: SignedVerificationCertificate = serde_json::from_str(&raw)?;
             if trusted_pubkey.is_empty() {
                 if let Ok(env_pk) = std::env::var("CUSTODIAN_TRUSTED_PUBKEY")
                     .or_else(|_| std::env::var("VERIGATE_TRUSTED_PUBKEY"))
@@ -483,7 +511,7 @@ fn run() -> Result<ExitCode> {
                 expected_target_sha256,
                 enforce_expiry: true,
             };
-            let res = verify_certificate(&cert, &policy);
+            let res = verify_any_certificate_json(&raw, &policy)?;
             println!("{}", serde_json::to_string_pretty(&res)?);
             if !res.valid {
                 return Ok(ExitCode::from(1));
@@ -621,6 +649,60 @@ fn run() -> Result<ExitCode> {
             }
             if summary.passed != summary.total {
                 return Ok(ExitCode::from(1));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Metrics { json } => {
+            let m = RunLedger::new(RunLedger::default_path()).compute_metrics();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&m)?);
+            } else {
+                println!(
+                    "========================================================================"
+                );
+                println!("  CUSTODIAN SEAL — LONGITUDINAL DOGFOOD PRECISION SCORECARD");
+                println!(
+                    "========================================================================"
+                );
+                println!(
+                    "  Real Repo Runs: {} (MCP: {}, CLI: {}, GUI: {}) | Unique Repos: {} | Bench Runs: {}",
+                    m.real_runs_total, m.mcp_runs, m.cli_runs, m.gui_runs, m.unique_repos_verified, m.incident_lab_runs
+                );
+                println!(
+                    "  Real Catches: {} (Surviving Poisons: {}, Oracle/Silent: {}, Sec/Secrets: {}, Framing: {})",
+                    m.real_catches_total,
+                    m.surviving_poisons_caught,
+                    m.oracle_or_silent_failure_catches,
+                    m.security_or_secret_catches,
+                    m.framing_biases_caught
+                );
+                println!(
+                    "  Mutation Precision: True Kill Rate {:.1}% ({} killed / {} survived) | AST Stillborn Rate {:.1}% ({} compile err / {} exec)",
+                    m.true_assertion_kill_rate_pct,
+                    m.total_poisons_killed,
+                    m.total_poisons_survived,
+                    m.ast_stillborn_rate_pct,
+                    m.total_stillborn_compile_errors,
+                    m.total_poisons_executed
+                );
+                println!(
+                    "  Integrity: Pinned Keys {:.1}% | Strong Sandbox {:.1}% | Verdicts: {} AUTO, {} REVIEW, {} BLOCK",
+                    m.pinned_cert_ratio_pct,
+                    m.strong_sandbox_ratio_pct,
+                    m.auto_approve_count,
+                    m.human_review_count,
+                    m.block_count
+                );
+                for r in &m.repos {
+                    let kr = r
+                        .latest_kill_rate_pct
+                        .map(|k| format!("{k:.1}%"))
+                        .unwrap_or_else(|| "N/A".into());
+                    println!(
+                        "    - {:<20} | runs: {:>2} | latest: {:<21} ({:>3}/100, kill {:<6}) | survivors: {} | findings: {}",
+                        r.repo, r.runs, r.latest_decision, r.latest_trust_score, kr, r.surviving_poisons_caught, r.findings_caught
+                    );
+                }
             }
             Ok(ExitCode::SUCCESS)
         }

@@ -11,5 +11,5 @@ pub use incidents::{
     run_single_enterprise_incident, run_single_enterprise_incident_with_key,
     EnterpriseIncidentCatalogItem, EnterpriseIncidentResult, EnterpriseProofSuiteSummary,
 };
-pub use ledger::{LedgerEntry, RunLedger};
+pub use ledger::{DogfoodMetrics, DogfoodRepoSummary, LedgerEntry, RunLedger};
 pub use orchestrator::{run_verification_pipeline, VerifyOptions};

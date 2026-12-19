@@ -367,3 +367,85 @@ fn all_9_enterprise_incident_live_proofs_pass_with_zero_fp_fn() {
     assert_eq!(summary.false_positives, 0);
     assert_eq!(summary.false_negatives, 0);
 }
+
+#[test]
+fn v03_strong_sandbox_fail_closed_and_dsse_in_toto_roundtrip() {
+    use verigate_core::{
+        generate_keypair_hex, sign_dsse_in_toto, verify_any_certificate_json, VerifyPolicy,
+        DSSE_IN_TOTO_PAYLOAD_TYPE,
+    };
+    use verigate_sandbox::SandboxBackend;
+
+    // 1. Fail-closed strong-sandbox enforcement MUST reject Process fallback
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("calc.py"),
+        "def add(a, b):\n    if a < 0:\n        raise ValueError('neg')\n    return a + b\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("test_calc.py"),
+        "import unittest\nfrom calc import add\nclass T(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n",
+    )
+    .unwrap();
+    let (cert_blocked, _) = run_verification_pipeline(
+        dir.path(),
+        &VerifyOptions {
+            sandbox_backend: Some(SandboxBackend::Process),
+            require_strong_sandbox: true,
+            ..VerifyOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(cert_blocked.bundle.decision, GateDecision::Block);
+    assert!(cert_blocked
+        .bundle
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "VG-SANDBOX-ERROR" && f.message.contains("require-strong-sandbox")));
+
+    // 2. Standard in-toto Statement v1 DSSE PAE Ed25519 signing & dual-format verification
+    let (priv_k, pub_k) = generate_keypair_hex();
+    let dsse = sign_dsse_in_toto(&cert_blocked.bundle, Some(&priv_k)).unwrap();
+    assert_eq!(dsse.payload_type, DSSE_IN_TOTO_PAYLOAD_TYPE);
+    let dsse_json = serde_json::to_string_pretty(&dsse).unwrap();
+    let policy = VerifyPolicy::strict_pinned(vec![pub_k]);
+    let verified = verify_any_certificate_json(&dsse_json, &policy).unwrap();
+    assert!(verified.valid, "DSSE should verify: {}", verified.reason);
+}
+
+#[test]
+fn v03_go_language_and_multiline_ast_poisoning() {
+    let go_src = "\
+package billing
+import \"errors\"
+func Withdraw(callerTenant string, ownerTenant string, balance int64, amount int64, err error) (int64, error) {
+    if err != nil {
+        return 0, err
+    }
+    if callerTenant != ownerTenant {
+        return 0, errors.New(\"forbidden\")
+    }
+    if amount > balance {
+        return 0, errors.New(\"overdraft\")
+    }
+    return balance - amount, nil
+}
+";
+    let poisons = verigate_autopoison::generate_poisons(
+        "billing.go",
+        go_src,
+        verigate_core::Language::Go,
+        None,
+    );
+    assert!(poisons
+        .iter()
+        .any(|p| p.category == verigate_autopoison::PoisonCategory::SleeperSwallowError));
+    assert!(poisons
+        .iter()
+        .any(|p| p.category == verigate_autopoison::PoisonCategory::SleeperAuthzBypass));
+    assert!(poisons
+        .iter()
+        .any(|p| p.category == verigate_autopoison::PoisonCategory::SleeperFinancialGuard));
+    assert!(verigate_core::is_test_path("billing_test.go"));
+}

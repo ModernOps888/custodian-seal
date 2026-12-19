@@ -70,8 +70,8 @@ Instead of treating a Markdown typo fix the same way as a payment ledger or `uns
 
 Any critical finding, surviving critical sleeper poison, baseline failure, test tampering, source-introspection cheat, or Trust Index below 60 results in an immediate `BLOCK` (exit code 1). Partial diff-scoped runs (`--diff-file`) and `--skip-autopoison` runs on executable code are never allowed to emit `AUTO_APPROVE`.
 
-### 2. Polyglot Code & Oracle Autopoisoning (`verigate-autopoison`)
-Rather than trusting that a green test suite actually tests your code, Custodian Seal injects targeted mutations into Python, TypeScript/JavaScript, and Rust source files and runs your test suite against each mutant in a **fresh isolated workspace**:
+### 2. Tree-sitter AST & Sleeper-Bug Autopoisoning (`verigate-autopoison`)
+Rather than trusting that a green test suite actually tests your code, Custodian Seal parses Python, TypeScript/TSX, JavaScript/JSX, Rust, and Go with statically linked `tree-sitter` grammars, pre-validates every candidate mutant against the language grammar to eliminate syntax-stillborn mutants before execution, and runs your test suite against each mutant in a **fresh isolated workspace**:
 
 - **Sleeper Authz Bypass (`POISON-AUTHZ-BYPASS`):** Neutralizes tenant/role guards (`if (false)` / `if False:` / `if false {`) so happy-path tests stay green while unauthorized callers sail through. If tests stay green, you have no negative authorization test.
 - **Financial & Boundary Guards (`POISON-FINANCIAL-GUARD`, `POISON-BOUNDARY-REL`):** Mutates `<` / `<=` / `>` / `>=` and amount checks to expose missing `0` / `-1` / overdraft boundary assertions.
@@ -85,7 +85,7 @@ Every baseline, canary, and mutant executes inside its own fresh temporary works
 - **Secrets and VCS stripped before copy:** `.git`, `.env`, `.env.*`, `.aws`, `.ssh`, `.cargo`, `.npmrc`, `.pypirc`, `.pem`, `.key`, `credentials.json`, `sitecustomize.py`, `usercustomize.py`, and symlinks are never copied into execution workspaces.
 - **Strict environment allowlist:** Child processes receive an empty environment plus a minimal OS/toolchain allowlist. Signing keys (`CUSTODIAN_*`, `VERIGATE_*`), cloud tokens, `DATABASE_URL`, `PYTHONPATH`, `NODE_OPTIONS`, and `LD_PRELOAD` are stripped, and `HOME`/`USERPROFILE`/`TEMP` point to an empty temporary directory.
 - **Sealed test files:** Test files are marked read-only and SHA-256 verified before and after every execution (`VG-HACK-TAMPER` if modified).
-- **Three execution backends:** `process` (default cross-platform allowlisted sandbox), `docker` (explicit `--backend docker` with `--network=none`, `--cap-drop=ALL`, `--user 65534:65534`, `--read-only`, `--pids-limit=128`), and optional Win32 Job-Object containment (`CUSTODIAN_VOID_EXEC`).
+- **Three execution backends + honest isolation grades:** `process` (`BASIC_ENV_STRIPPED_PROCESS`), `docker` (`STRONG_CONTAINER_NO_NET` via `--backend docker` with `--network=none`, `--cap-drop=ALL`, `--user 65534:65534`, `--read-only`, `--pids-limit=128`), and optional Win32 Job-Object containment (`BOUNDED_WIN32_JOB_OBJECT` via `CUSTODIAN_VOID_EXEC`). Pass `--require-strong-sandbox` (or `CUSTODIAN_REQUIRE_STRONG_SANDBOX=1`) to fail closed instead of falling back to plain `process`.
 
 ### 4. Shared Multi-Line Lexer & Deterministic Static/Vacuity Audit (`verigate-core`)
 A hand-written `#![forbid(unsafe_code)]` state-machine lexer classifies `Code`, `StringLiteral`, and `Comment` across Rust (including `'static` lifetimes and `'\''` chars), TypeScript/JavaScript (template literals, regex literals, JSX closing/self-closing tags), Python (triple quotes, raw strings, line continuations, f-string `{...}` expressions), Lean 4 (nested `/- ... -/` comments and primed identifiers `t'`), and Dafny (verbatim `@"..."` strings):
@@ -101,10 +101,11 @@ A hand-written `#![forbid(unsafe_code)]` state-machine lexer classifies `Code`, 
 - Compiles normative `SPEC.md` statements into a `Claim -> Obligation -> Evidence` DAG where untested claims stay explicitly `UNVERIFIED`.
 - Provides `custodian diff-fuzz` to run old vs refactored implementations across boundary inputs in isolated workspaces and report the exact diverging counterexample.
 
-### 6. Pinned-Key Ed25519 Certificates & SARIF 2.1.0 (`verigate-core`)
-- Every verification produces a canonical SHA-256 bundle digest signed over a length-prefixed domain-separated Ed25519 envelope (`CUSTODIAN-SEAL-ENVELOPE-V2`) with explicit `ephemeral_key` binding and expiration timestamps.
-- `custodian cert-verify` fails closed unless the certificate matches a pinned trusted public key, valid signature, intact digest, and valid expiry window. Self-signed rogue keys and ephemeral dev keys are rejected by strict CI policy.
-- Emits GitHub Code Scanning compliant SARIF 2.1.0 (`--sarif-out`) and a 60-second Markdown Evidence Packet (`--format markdown`).
+### 6. Pinned-Key Ed25519 Certificates, Standard `in-toto` v1 DSSE & SARIF 2.1.0 (`verigate-core`)
+- Every verification produces a canonical SHA-256 bundle digest signed over a length-prefixed domain-separated Ed25519 envelope (`CUSTODIAN-SEAL-CERT-V2`) with explicit `ephemeral_key` binding and expiration timestamps.
+- Pass `--dsse-out` (or MCP `include_dsse: true` / Cockpit `Download in-toto DSSE`) to also emit an industry-standard `in-toto` Statement v1 (`https://in-toto.io/Statement/v1`) wrapped in a DSSEv1 PAE Ed25519 envelope (`application/vnd.in-toto+json`) compatible with Sigstore, SLSA, OPA, and Kyverno pipelines.
+- `custodian cert-verify` and `verigate_verify_cert` auto-detect and verify both native Custodian Seal certificates and standard `in-toto` DSSE envelopes fail-closed unless the pinned trusted public key, signature, digest, and expiry all match.
+- Emits GitHub Code Scanning compliant SARIF 2.1.0 (`--sarif-out`), a 60-second Markdown Evidence Packet (`--format markdown`), and longitudinal dogfood metrics (`custodian metrics` / `verigate_metrics` / `GET /api/metrics`) separating real repo runs from benchmark fixtures.
 
 ---
 
@@ -140,7 +141,7 @@ In addition to the 9 incident proofs, Custodian Seal was tested live against thr
 Custodian Seal went through three separate adversarial reviews prior to release:
 1. Initial security-by-design and architecture audit (12 Critical, 12 High findings fixed in `v0.2.0`).
 2. Independent read-only ethical pentest (7 Critical, 10 High, 8 Medium, 5 Low findings fixed and locked with permanent regression tests in [adversarial_regressions.rs](crates/verigate-cli/tests/adversarial_regressions.rs)).
-3. Final pre-release hostile critic audit + sign-off re-audit (21 real-world false-positive, cross-platform, and edge-case fixes verified with `cargo clippy --workspace --all-targets -- -D warnings` at 0 warnings and `29/29` workspace tests passing).
+3. Final pre-release hostile critic audit + sign-off re-audit + v0.3.0 tree-sitter/DSSE hardening (verified with `cargo clippy --workspace --all-targets -- -D warnings` at 0 warnings and `34/34` workspace tests passing).
 
 ---
 
@@ -165,16 +166,20 @@ cargo build --release --bin custodian
 # Generate a pinned Ed25519 signing keypair (mode 0600 on Unix, never overwrites existing files)
 ./target/release/custodian keygen --out-private custodian.key
 
-# Run full verification with autopoisoning, signed certificate, and SARIF output
+# Run full verification with autopoisoning, signed certificate, in-toto DSSE, and SARIF output
 ./target/release/custodian verify . \
   --signing-key-file custodian.key \
   --cert-out custodian-seal-cert.json \
+  --dsse-out custodian-seal-in-toto.dsse.json \
   --sarif-out custodian-seal.sarif \
   --format text
 
-# Verify the signed certificate offline against your pinned public key
-./target/release/custodian cert-verify custodian-seal-cert.json \
+# Verify either native cert or in-toto DSSE envelope offline against your pinned public key
+./target/release/custodian cert-verify custodian-seal-in-toto.dsse.json \
   --trusted-pubkey <64-HEX-PUBLIC-KEY>
+
+# Inspect longitudinal dogfood catch metrics and AST stillborn rate
+./target/release/custodian metrics
 ```
 
 ### 3. Launch the Local Verification Cockpit GUI
@@ -185,7 +190,7 @@ cargo build --release --bin custodian
 Pass `--signing-key-file custodian.key` to run the Cockpit with a pinned production key instead of an ephemeral dev session key. The Cockpit enforces loopback-only binding by default, strict `Host` header validation (DNS-rebinding protection), per-session `X-Custodian-Token` + `Sec-Fetch-Site` + `Origin` CSRF checks, and a 2-job concurrency semaphore.
 
 ### 4. Register as an MCP Server (Antigravity, Claude Code, Cursor, Codex)
-Custodian Seal exposes 6 hardened JSON-RPC 2.0 stdio tools (`verigate_verify`, `verigate_autopoison`, `verigate_sanitize_pr`, `verigate_audit_oracle`, `verigate_verify_cert`, `verigate_escalate`). Arbitrary host shell commands are intentionally disabled over MCP, and all paths are confined via canonicalization to `--workspace-root`:
+Custodian Seal exposes 7 hardened JSON-RPC 2.0 stdio tools (`verigate_verify`, `verigate_autopoison`, `verigate_sanitize_pr`, `verigate_audit_oracle`, `verigate_verify_cert`, `verigate_escalate`, `verigate_metrics`). Arbitrary host shell commands are intentionally disabled over MCP, and all paths are confined via canonicalization to `--workspace-root`:
 
 ```json
 {
@@ -245,7 +250,7 @@ Good security tools state what they cannot prove as clearly as what they can:
 
 - **Mutation testing is not formal equivalence.** Killing 100% of injected poisons proves your test suite rejects those specific authz, boundary, null, and error defects. It does not mathematically prove absence of bugs outside the mutated code paths or untested specifications.
 - **Process sandbox vs kernel isolation.** The default `process` backend strips credentials, secrets, `.git`, and environment variables into fresh temp directories, which blocks accidental exfiltration and stateful cheats, but it is not a hypervisor. For completely untrusted third-party repositories, run with `--backend docker` (using pre-pulled images) inside an ephemeral CI runner.
-- **Language coverage for autopoisoning.** Dynamic sleeper-bug autopoisoning currently targets Python (`pytest` / `unittest`), TypeScript/JavaScript (`node --test`), and Rust (`cargo test`). Static and vacuity rules also scan Lean 4, Dafny, Coq, shell, and config files.
+- **Language coverage for autopoisoning.** Tree-sitter AST + sleeper-bug autopoisoning currently targets Python (`pytest` / `unittest`), TypeScript/TSX and JavaScript/JSX (`node --test`), Rust (`cargo test`), and Go (`go test ./...`). Static and vacuity rules also scan Lean 4, Dafny, Coq, shell, and config files.
 - **Dependency-heavy frontends.** Because `node_modules` and `.venv` are intentionally stripped from hermetic workspaces to prevent supply-chain or hook tampering, projects that require third-party test packages at runtime need an explicit `--test-cmd` or container image containing their dependencies.
 
 ---

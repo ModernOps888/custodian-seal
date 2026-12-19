@@ -36,6 +36,7 @@ pub struct VerifyOptions {
     /// Marks whether the provided signing key is an auto-generated session-ephemeral key (CRIT-05).
     pub signing_key_ephemeral: bool,
     pub sandbox_backend: Option<SandboxBackend>,
+    pub require_strong_sandbox: bool,
     pub timeout_ms: u64,
     pub cert_ttl_hours: i64,
     pub upstream_attestations: Vec<UpstreamAttestationRef>,
@@ -74,6 +75,7 @@ impl Default for VerifyOptions {
             signing_key_hex: None,
             signing_key_ephemeral: false,
             sandbox_backend: None,
+            require_strong_sandbox: false,
             timeout_ms: 25_000,
             cert_ttl_hours: 24,
             upstream_attestations: Vec::new(),
@@ -233,6 +235,9 @@ pub fn run_verification_pipeline(
         let mut sb_cfg = SandboxConfig::default();
         if let Some(b) = opts.sandbox_backend {
             sb_cfg.backend = b;
+        }
+        if opts.require_strong_sandbox {
+            sb_cfg.require_strong_sandbox = true;
         }
         sb_cfg.timeout_ms = opts.timeout_ms;
 

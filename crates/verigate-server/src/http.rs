@@ -32,7 +32,7 @@ use tokio::sync::Semaphore;
 use verigate_core::walker::canonicalize_within_root;
 use verigate_core::{
     generate_keypair_hex, render_markdown_evidence_packet, render_sarif, sanitize_pr_metadata,
-    verify_certificate, SignedVerificationCertificate, VerifyPolicy, PRODUCT_NAME, TOOL_VERSION,
+    sign_dsse_in_toto, verify_any_certificate_json, VerifyPolicy, PRODUCT_NAME, TOOL_VERSION,
 };
 use verigate_sandbox::SandboxBackend;
 use zeroize::Zeroizing;
@@ -220,6 +220,7 @@ struct HealthResponse {
     product: &'static str,
     version: &'static str,
     sandbox_backend: &'static str,
+    isolation_grade: &'static str,
     pinned_public_key_hex: String,
     ephemeral_session_key: bool,
     csrf_token: String,
@@ -233,6 +234,7 @@ async fn api_health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> 
         product: PRODUCT_NAME,
         version: TOOL_VERSION,
         sandbox_backend: state.sandbox_backend.as_str(),
+        isolation_grade: state.sandbox_backend.isolation_grade(),
         pinned_public_key_hex: state.public_key_hex.clone(),
         ephemeral_session_key: state.ephemeral_session_key,
         csrf_token: state.csrf_token.clone(),
@@ -252,6 +254,14 @@ async fn api_runs(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         .await
         .unwrap_or_default();
     Json(serde_json::json!({ "runs": entries }))
+}
+
+async fn api_metrics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let ledger = state.ledger.clone();
+    let metrics = tokio::task::spawn_blocking(move || ledger.compute_metrics())
+        .await
+        .unwrap_or_default();
+    Json(metrics)
 }
 
 async fn api_incidents_catalog() -> impl IntoResponse {
@@ -316,8 +326,10 @@ async fn api_verify(
             let _ = ledger.append("gui", &cert);
             let markdown = render_markdown_evidence_packet(&cert);
             let sarif = render_sarif(&cert);
+            let dsse = sign_dsse_in_toto(&cert.bundle, Some(&state.signing_key_hex)).ok();
             Json(serde_json::json!({
                 "certificate": cert,
+                "dsse": dsse,
                 "markdown": markdown,
                 "sarif": sarif
             }))
@@ -430,17 +442,6 @@ async fn api_cert_verify(
         return (code, Json(serde_json::json!({ "error": msg }))).into_response();
     }
 
-    let cert: SignedVerificationCertificate = match serde_json::from_str(&req.certificate_json) {
-        Ok(c) => c,
-        Err(_) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": "Invalid SignedVerificationCertificate JSON" })),
-            )
-                .into_response();
-        }
-    };
-
     // HIGH-03: When the server is configured with a real pinned signing key, NEVER allow
     // untrusted HTTP requests to widen the trust root or enable ephemeral bypass!
     let policy = if !state.ephemeral_session_key {
@@ -460,8 +461,14 @@ async fn api_cert_verify(
         p
     };
 
-    let check = verify_certificate(&cert, &policy);
-    Json(check).into_response()
+    match verify_any_certificate_json(&req.certificate_json, &policy) {
+        Ok(check) => Json(check).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": format!("Invalid Certificate or DSSE JSON: {e}") })),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -535,6 +542,7 @@ pub async fn serve_cockpit(cfg: CockpitConfig) -> Result<()> {
         .route("/app.js", get(serve_js))
         .route("/api/health", get(api_health))
         .route("/api/runs", get(api_runs))
+        .route("/api/metrics", get(api_metrics))
         .route("/api/incidents", get(api_incidents_catalog))
         .route("/api/incidents/run", post(api_incidents_run))
         .route("/api/verify", post(api_verify))
@@ -549,9 +557,10 @@ pub async fn serve_cockpit(cfg: CockpitConfig) -> Result<()> {
         .with_state(state.clone());
 
     eprintln!(
-        "Custodian Seal Cockpit listening on http://{} (sandbox={}, pubkey={}..., ephemeral={})",
+        "Custodian Seal Cockpit listening on http://{} (sandbox={}, grade={}, pubkey={}..., ephemeral={})",
         bound_addr,
         state.sandbox_backend.as_str(),
+        state.sandbox_backend.isolation_grade(),
         &state.public_key_hex[..16],
         state.ephemeral_session_key
     );

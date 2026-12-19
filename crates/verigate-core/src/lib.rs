@@ -9,10 +9,12 @@ pub mod types;
 pub mod walker;
 
 pub use certificate::{
-    compute_bundle_sha256, derive_public_key_hex, generate_keypair_hex,
+    compute_bundle_sha256, derive_public_key_hex, dsse_pae, generate_keypair_hex,
     render_markdown_evidence_packet, render_sarif, render_text_summary, sign_certificate,
-    sign_certificate_with_mode, verify_certificate, CertificateVerification,
-    SignedVerificationCertificate, VerifyPolicy,
+    sign_certificate_with_mode, sign_dsse_in_toto, verify_any_certificate_json, verify_certificate,
+    verify_dsse_in_toto, CertificateVerification, DsseEnvelope, DsseSignature, InTotoStatement,
+    InTotoSubject, SignedVerificationCertificate, VerifyPolicy, CUSTODIAN_IN_TOTO_PREDICATE_TYPE,
+    DSSE_IN_TOTO_PAYLOAD_TYPE, IN_TOTO_STATEMENT_TYPE,
 };
 pub use framing::{
     sanitize_pr_metadata, scan_source_for_trojan_unicode, SanitizedMetadata, StrippedBias,

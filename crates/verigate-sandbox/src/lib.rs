@@ -48,6 +48,19 @@ impl SandboxBackend {
         }
     }
 
+    /// Honest security isolation grade (never overclaims plain process isolation as a sandbox).
+    pub fn isolation_grade(self) -> &'static str {
+        match self {
+            Self::Docker => "STRONG_CONTAINER_NO_NET",
+            Self::VoidWin32 => "BOUNDED_WIN32_JOB_OBJECT",
+            Self::Process => "BASIC_ENV_STRIPPED_PROCESS",
+        }
+    }
+
+    pub fn is_strong(self) -> bool {
+        matches!(self, Self::Docker | Self::VoidWin32)
+    }
+
     pub fn auto_detect() -> Self {
         // Explicit user-configured Win32 Job-Object helper (`VERIGATE_VOID_EXEC` / `CUSTODIAN_VOID_EXEC`)
         if void_exec_path().is_some() {
@@ -75,18 +88,25 @@ pub struct SandboxConfig {
     /// Optional explicit Docker image override; otherwise resolved dynamically from command (`python`/`node`/`cargo`).
     pub docker_image: Option<String>,
     pub seal_tests_readonly: bool,
+    /// Fail closed if only `Process` fallback is available (blocks untrusted execution without Docker/Void).
+    #[serde(default)]
+    pub require_strong_sandbox: bool,
     /// Optional shared `CARGO_TARGET_DIR` (outside source tree) for fast Rust tests.
     pub cargo_target_dir: Option<PathBuf>,
 }
 
 impl Default for SandboxConfig {
     fn default() -> Self {
+        let require_strong = std::env::var("CUSTODIAN_REQUIRE_STRONG_SANDBOX")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
         Self {
             backend: SandboxBackend::auto_detect(),
             timeout_ms: 25_000,
             max_mem_mb: 512,
             docker_image: None,
             seal_tests_readonly: true,
+            require_strong_sandbox: require_strong,
             cargo_target_dir: None,
         }
     }
@@ -181,6 +201,8 @@ fn resolve_docker_image(command: &[String], override_img: Option<&str>) -> Strin
         .unwrap_or_default();
     if bin.contains("cargo") || bin.contains("rustc") {
         "rust:1-slim".to_string()
+    } else if bin == "go" || bin.ends_with("/go") || bin.ends_with("\\go.exe") {
+        "golang:1.23-alpine".to_string()
     } else if bin.contains("node") || bin.contains("npm") || bin.contains("npx") {
         "node:22-slim".to_string()
     } else {
@@ -216,6 +238,9 @@ fn is_allowed_host_env_key(key: &str) -> bool {
             | "LC_ALL"
             | "CARGO_HOME"
             | "RUSTUP_HOME"
+            | "GOPATH"
+            | "GOMODCACHE"
+            | "GOROOT"
     )
 }
 
@@ -531,6 +556,13 @@ impl HermeticWorkspace {
     pub fn execute(&self, command: &[String], config: &SandboxConfig) -> Result<ExecutionResult> {
         if command.is_empty() {
             return Err(anyhow!("cannot execute empty command"));
+        }
+        if config.require_strong_sandbox && !config.backend.is_strong() {
+            return Err(anyhow!(
+                "FAIL-CLOSED: --require-strong-sandbox is active, refusing `{}` ({}) — configure Docker (`--backend docker`) or Win32 Void (`CUSTODIAN_VOID_EXEC`)",
+                config.backend.as_str(),
+                config.backend.isolation_grade()
+            ));
         }
 
         let mut res = match config.backend {

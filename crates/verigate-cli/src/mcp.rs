@@ -12,13 +12,14 @@ use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
-use verigate_autopoison::{run_autopoisoning, AutopoisonConfig};
+use verigate_autopoison::{parse_unified_diff, run_autopoisoning, AutopoisonConfig};
 use verigate_core::walker::{canonicalize_within_root, walk_repository, RepoWalkConfig};
 use verigate_core::{
-    build_escalation_ticket, sanitize_pr_metadata, verify_certificate, EscalationKind,
-    SignedVerificationCertificate, VerifyPolicy, PRODUCT_NAME, TOOL_VERSION,
+    build_escalation_ticket, sanitize_pr_metadata, sign_dsse_in_toto, verify_any_certificate_json,
+    EscalationKind, VerifyPolicy, PRODUCT_NAME, TOOL_VERSION,
 };
 use verigate_oracle::audit_test_oracle;
+use verigate_sandbox::SandboxConfig;
 use verigate_server::{run_verification_pipeline, RunLedger, VerifyOptions};
 use zeroize::Zeroizing;
 
@@ -206,19 +207,25 @@ fn tool_definitions() -> Value {
                     "pr_metadata": { "type": "string" },
                     "spec_text": { "type": "string" },
                     "diff_text": { "type": "string" },
-                    "max_poisons": { "type": "integer", "default": 16, "maximum": 64 }
+                    "max_poisons": { "type": "integer", "default": 16, "maximum": 64 },
+                    "skip_autopoison": { "type": "boolean", "default": false },
+                    "timeout_ms": { "type": "integer", "default": 25000, "minimum": 1000, "maximum": 300000 },
+                    "require_strong_sandbox": { "type": "boolean", "default": false },
+                    "include_dsse": { "type": "boolean", "default": false, "description": "Also emit standard in-toto Statement v1 DSSE PAE envelope" }
                 },
                 "required": ["repo_path"]
             }
         },
         {
             "name": "verigate_autopoison",
-            "description": "Runs polyglot Code & Oracle Autopoisoning inside isolated per-mutant sandboxes using safe auto-detected runners only (no arbitrary host commands).",
+            "description": "Runs tree-sitter AST + sleeper-bug polyglot Code & Oracle Autopoisoning (Rust, Python, JS/TS, Go) inside isolated per-mutant sandboxes using safe auto-detected runners only.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "repo_path": { "type": "string" },
-                    "max_poisons": { "type": "integer", "default": 16, "maximum": 64 }
+                    "diff_text": { "type": "string", "description": "Optional unified git diff to scope poisons strictly to changed lines" },
+                    "max_poisons": { "type": "integer", "default": 16, "maximum": 64 },
+                    "require_strong_sandbox": { "type": "boolean", "default": false }
                 },
                 "required": ["repo_path"]
             }
@@ -248,7 +255,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "verigate_verify_cert",
-            "description": "Strict fail-closed Ed25519 certificate verifier requiring pinned trusted public key(s) and non-expired envelope signature.",
+            "description": "Strict fail-closed Ed25519 verifier supporting BOTH native Custodian Seal certificates AND standard in-toto Statement v1 DSSE PAE envelopes.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -272,6 +279,14 @@ fn tool_definitions() -> Value {
                     "recommended_resolution": { "type": "string" }
                 },
                 "required": ["kind", "summary", "conflicting_evidence", "recommended_resolution"]
+            }
+        },
+        {
+            "name": "verigate_metrics",
+            "description": "Returns longitudinal dogfood precision metrics computed strictly from real persisted ledger runs (catches, true assertion kill rate, AST stillborn rate, pinned key & strong sandbox ratios, per-repo history).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
             }
         }
     ])
@@ -312,16 +327,54 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &McpConfig, ledger: &RunLedger) 
                     .and_then(|v| v.as_u64())
                     .unwrap_or(16)
                     .clamp(1, 64) as usize,
+                skip_autopoison: args
+                    .get("skip_autopoison")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                timeout_ms: args
+                    .get("timeout_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(25_000)
+                    .clamp(1_000, 300_000),
+                require_strong_sandbox: args
+                    .get("require_strong_sandbox")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
                 signing_key_hex: cfg.signing_key_hex.clone(),
                 ..VerifyOptions::default()
             };
+            let include_dsse = args
+                .get("include_dsse")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let (cert, _) = run_verification_pipeline(&repo, &opts)?;
             let _ = ledger.append("mcp", &cert);
-            Ok(serde_json::to_value(&cert)?)
+            if include_dsse {
+                let dsse = sign_dsse_in_toto(
+                    &cert.bundle,
+                    cfg.signing_key_hex.as_deref().map(|s| s.as_str()),
+                )?;
+                Ok(json!({ "certificate": cert, "dsse": dsse }))
+            } else {
+                Ok(serde_json::to_value(&cert)?)
+            }
         }
         "verigate_autopoison" => {
             let repo_raw = PathBuf::from(require_non_empty_str(args, "repo_path")?);
             let repo = canonicalize_within_root(&repo_raw, &cfg.workspace_roots)?;
+            let diff_lines = args
+                .get("diff_text")
+                .and_then(|v| v.as_str())
+                .map(parse_unified_diff)
+                .filter(|m| !m.is_empty());
+            let mut sb = SandboxConfig::default();
+            if args
+                .get("require_strong_sandbox")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                sb.require_strong_sandbox = true;
+            }
             // Security-by-Design (CRIT-05): arbitrary `test_cmd` is intentionally disallowed over MCP
             let ap_cfg = AutopoisonConfig {
                 max_poisons: args
@@ -330,6 +383,8 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &McpConfig, ledger: &RunLedger) 
                     .unwrap_or(16)
                     .clamp(1, 64) as usize,
                 test_command: None,
+                diff_lines,
+                sandbox: sb,
                 ..AutopoisonConfig::default()
             };
             let rep = run_autopoisoning(&repo, &ap_cfg)?;
@@ -355,7 +410,6 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &McpConfig, ledger: &RunLedger) 
         }
         "verigate_verify_cert" => {
             let raw = require_non_empty_str(args, "certificate_json")?;
-            let cert: SignedVerificationCertificate = serde_json::from_str(raw)?;
             let caller_keys: Vec<String> = args
                 .get("trusted_public_keys")
                 .and_then(|v| v.as_array())
@@ -387,7 +441,9 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &McpConfig, ledger: &RunLedger) 
                 .and_then(|v| v.as_str())
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
-            Ok(serde_json::to_value(verify_certificate(&cert, &policy))?)
+            Ok(serde_json::to_value(verify_any_certificate_json(
+                raw, &policy,
+            )?)?)
         }
         "verigate_escalate" => {
             let kind: EscalationKind = serde_json::from_value(
@@ -415,6 +471,7 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &McpConfig, ledger: &RunLedger) 
                 resolution,
             ))?)
         }
+        "verigate_metrics" => Ok(serde_json::to_value(ledger.compute_metrics())?),
         other => Err(anyhow!("unknown Custodian Seal MCP tool: {other}")),
     }
 }

@@ -7,6 +7,7 @@ const state = {
   health: null,
   csrfToken: "",
   currentCert: null,
+  currentDsse: null,
   currentMarkdown: "",
   currentSarif: null,
   incidentCatalog: [],
@@ -75,8 +76,9 @@ function switchView(viewName) {
   }
 }
 
-function renderCertificate(cert, markdown, sarif) {
+function renderCertificate(cert, markdown, sarif, dsse) {
   state.currentCert = cert;
+  state.currentDsse = dsse || null;
   state.currentMarkdown = markdown || "";
   state.currentSarif = sarif || null;
 
@@ -146,9 +148,10 @@ function renderCertificate(cert, markdown, sarif) {
     `${tamperText} | Stripped secrets: ${secretsStripped} | Biases: ${b.framing_biases_stripped}`;
   $("metric-digest").textContent = `SHA-256: ${(cert.bundle_sha256 || "").slice(0, 18)}...`;
 
-  // Show export buttons (hide SARIF if not returned for ledger/incident view)
+  // Show export buttons (hide SARIF/DSSE if not returned for ledger/incident view)
   $("export-group").hidden = false;
   $("btn-download-sarif").hidden = !state.currentSarif;
+  if ($("btn-download-dsse")) $("btn-download-dsse").hidden = !state.currentDsse;
 
   // Populate Kill Ledger
   const tbodyP = $("tbody-poisons");
@@ -250,7 +253,9 @@ async function fetchHealth() {
   const data = await res.json();
   state.health = data;
   state.csrfToken = data.csrf_token || "";
+  const grade = data.isolation_grade ? ` (${data.isolation_grade})` : "";
   $("pill-sandbox").textContent = `SANDBOX: ${data.sandbox_backend}`;
+  $("pill-sandbox").title = `Active execution isolation backend${grade}`;
   const keyTag = data.ephemeral_session_key ? "DEV KEY" : "PINNED KEY";
   $("pill-pubkey").textContent = `${keyTag}: ${data.pinned_public_key_hex.slice(0, 14)}...`;
   const pkInput = $("seal-pubkey-input");
@@ -374,7 +379,32 @@ async function runAllIncidents() {
   }
 }
 
+async function loadDogfoodMetrics() {
+  try {
+    const res = await fetch("/api/metrics");
+    if (!res.ok) return;
+    const m = await res.json();
+    if ($("sc-runs")) {
+      $("sc-runs").textContent = String(m.real_runs_total);
+      $("sc-runs-sub").textContent = `MCP ${m.mcp_runs} · CLI ${m.cli_runs} · GUI ${m.gui_runs} (${m.unique_repos_verified} repos)`;
+      $("sc-catches").textContent = String(m.real_catches_total);
+      $("sc-catches-sub").textContent = `${m.surviving_poisons_caught} poisons · ${m.oracle_or_silent_failure_catches} oracle · ${m.security_or_secret_catches} sec`;
+      $("sc-kill").textContent = `${Number(m.true_assertion_kill_rate_pct || 0).toFixed(1)}%`;
+      $("sc-kill-sub").textContent = `${m.total_poisons_killed} killed / ${m.total_poisons_survived} survived`;
+      $("sc-stillborn").textContent = `${Number(m.ast_stillborn_rate_pct || 0).toFixed(1)}%`;
+      $("sc-stillborn-sub").textContent = `${m.total_stillborn_compile_errors} compile err / ${m.total_poisons_executed} exec`;
+      $("sc-integrity").textContent = `${Number(m.pinned_cert_ratio_pct || 0).toFixed(0)}% / ${Number(m.strong_sandbox_ratio_pct || 0).toFixed(0)}%`;
+      $("sc-integrity-sub").textContent = `Pinned Ed25519 / Strong sandbox`;
+    }
+  } catch (err) {
+    if ($("sc-runs-sub")) {
+      $("sc-runs-sub").textContent = `Metrics unavailable: ${err.message}`;
+    }
+  }
+}
+
 async function loadLedger() {
+  loadDogfoodMetrics();
   const tbody = $("tbody-ledger");
   tbody.replaceChildren();
   try {
@@ -443,7 +473,7 @@ async function runAssaySubmit(ev) {
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || "Verification failed");
-    renderCertificate(data.certificate, data.markdown, data.sarif);
+    renderCertificate(data.certificate, data.markdown, data.sarif, data.dsse);
     status.textContent = `Completed (${data.certificate.bundle.decision.toUpperCase()}, Trust ${data.certificate.bundle.trust_score}/100).`;
   } catch (err) {
     status.textContent = `Error: ${err.message}`;
@@ -541,6 +571,11 @@ document.addEventListener("DOMContentLoaded", () => {
   $("btn-download-cert").addEventListener("click", () => {
     if (state.currentCert) downloadJson("custodian-seal-cert.json", state.currentCert);
   });
+  if ($("btn-download-dsse")) {
+    $("btn-download-dsse").addEventListener("click", () => {
+      if (state.currentDsse) downloadJson("custodian-seal-in-toto.dsse.json", state.currentDsse);
+    });
+  }
   $("btn-download-sarif").addEventListener("click", () => {
     if (state.currentSarif) downloadJson("custodian-seal.sarif", state.currentSarif);
   });

@@ -101,6 +101,9 @@ pub fn autodetect_test_command(repo_root: &Path) -> Option<Vec<String>> {
     if repo_root.join("Cargo.toml").is_file() {
         return Some(vec!["cargo".into(), "test".into(), "--quiet".into()]);
     }
+    if repo_root.join("go.mod").is_file() {
+        return Some(vec!["go".into(), "test".into(), "./...".into()]);
+    }
 
     let (files, _) = walk_repository(repo_root, &RepoWalkConfig::default()).ok()?;
     let js_ts_node_tests: Vec<String> = files
@@ -201,7 +204,7 @@ pub fn autodetect_test_command(repo_root: &Path) -> Option<Vec<String>> {
 fn compile_error_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?:error\[E\d{4}\]|could not compile|SyntaxError:|error TS\d{4}:|ERR_INVALID_TYPESCRIPT_SYNTAX|ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX)")
+        Regex::new(r"(?:error\[E\d{4}\]|could not compile|SyntaxError:|error TS\d{4}:|ERR_INVALID_TYPESCRIPT_SYNTAX|ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX|\[build failed\]|syntax error:|cannot use |undefined: )")
             .expect("valid compile error regex")
     })
 }
@@ -264,6 +267,7 @@ pub fn run_autopoisoning(repo_root: &Path, config: &AutopoisonConfig) -> Result<
             error_poisons_killed: 0,
             tautological_oracle_suspected: false,
             sandbox_backend: baseline.backend.as_str().to_string(),
+            isolation_grade: baseline.backend.isolation_grade().to_string(),
             stripped_secret_entries,
             poison_ledger: Vec::new(),
         };
@@ -338,7 +342,7 @@ pub fn run_autopoisoning(repo_root: &Path, config: &AutopoisonConfig) -> Result<
             if let (Some(src), Some(&lang)) = (originals.get(*rel), original_langs.get(*rel)) {
                 let comment_line = match lang {
                     Language::Python => "\n# custodian-seal-noop-canary\n",
-                    Language::Rust | Language::TypeScript | Language::JavaScript => {
+                    Language::Rust | Language::TypeScript | Language::JavaScript | Language::Go => {
                         "\n// custodian-seal-noop-canary\n"
                     }
                 };
@@ -395,6 +399,7 @@ pub fn run_autopoisoning(repo_root: &Path, config: &AutopoisonConfig) -> Result<
                 error_poisons_killed: 0,
                 tautological_oracle_suspected: true,
                 sandbox_backend: baseline.backend.as_str().to_string(),
+                isolation_grade: baseline.backend.isolation_grade().to_string(),
                 stripped_secret_entries,
                 poison_ledger: vec![PoisonDetailSummary {
                     poison_id: "CANARY-NOOP-001".to_string(),
@@ -705,6 +710,7 @@ pub fn run_autopoisoning(repo_root: &Path, config: &AutopoisonConfig) -> Result<
         error_poisons_killed: error_killed,
         tautological_oracle_suspected,
         sandbox_backend: baseline.backend.as_str().to_string(),
+        isolation_grade: baseline.backend.isolation_grade().to_string(),
         stripped_secret_entries,
         poison_ledger,
     };

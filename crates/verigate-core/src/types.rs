@@ -12,6 +12,7 @@ pub enum Language {
     TypeScript,
     JavaScript,
     Rust,
+    Go,
 }
 
 impl Language {
@@ -21,6 +22,7 @@ impl Language {
             "ts" | "tsx" | "mts" | "cts" => Some(Self::TypeScript),
             "js" | "jsx" | "mjs" | "cjs" => Some(Self::JavaScript),
             "rs" => Some(Self::Rust),
+            "go" => Some(Self::Go),
             _ => None,
         }
     }
@@ -31,6 +33,7 @@ impl Language {
             Self::TypeScript => "typescript",
             Self::JavaScript => "javascript",
             Self::Rust => "rust",
+            Self::Go => "go",
         }
     }
 }
@@ -234,6 +237,8 @@ pub struct AutopoisonMetrics {
     pub error_poisons_killed: usize,
     pub tautological_oracle_suspected: bool,
     pub sandbox_backend: String,
+    #[serde(default)]
+    pub isolation_grade: String,
     pub stripped_secret_entries: usize,
     #[serde(default)]
     pub poison_ledger: Vec<PoisonDetailSummary>,

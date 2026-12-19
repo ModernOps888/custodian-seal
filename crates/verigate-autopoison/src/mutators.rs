@@ -176,6 +176,14 @@ fn skip_non_executable_line(trimmed: &str, lang: Language) -> bool {
                 || trimmed.starts_with("pub fn ")
                 || trimmed.starts_with("pub async fn ")
         }
+        Language::Go => {
+            trimmed.starts_with("//")
+                || trimmed.starts_with("/*")
+                || trimmed.starts_with("package ")
+                || trimmed.starts_with("import ")
+                || trimmed.starts_with("type ")
+                || trimmed.starts_with("func ")
+        }
     }
 }
 
@@ -507,6 +515,23 @@ pub fn generate_poisons(
                         }
                     }
                 }
+                Language::Go => {
+                    if let Some(if_pos) = code_line.find("if ") {
+                        if let Some(lbrace) = find_top_level_delim(&code_line, if_pos + 3, b'{') {
+                            let cond_part = &code_line[if_pos + 3..lbrace];
+                            if !cond_part.contains(';') && lbrace > if_pos + 3 {
+                                push_poison(
+                                    PoisonCategory::SleeperAuthzBypass,
+                                    if_pos + 3,
+                                    lbrace,
+                                    "false ".to_string(),
+                                    "Sleeper IDOR/Authz poison: neutralized Go authorization guard (`if false {`)".to_string(),
+                                    "Add negative Go test asserting unauthorized caller returns an error.".to_string(),
+                                );
+                            }
+                        }
+                    }
+                }
             }
             for (op, repl, msg) in [
                 (
@@ -659,6 +684,22 @@ pub fn generate_poisons(
                     }
                 }
             }
+            Language::Go => {
+                if trimmed == "return false" || trimmed.starts_with("return false,") {
+                    if let Some(start) = line_no_nl.find("false") {
+                        push_poison(
+                            PoisonCategory::SleeperSwallowError,
+                            start,
+                            start + 5,
+                            "true".to_string(),
+                            "Sleeper fail-open poison: flipped Go fail-closed `false` to `true`"
+                                .to_string(),
+                            "Add negative Go test asserting guard returns `false` on rejection."
+                                .to_string(),
+                        );
+                    }
+                }
+            }
         }
 
         // --- Category B4: Null / Empty Defensive Guard Bypass (ALL 7 BlindSpotEval patterns!) ---
@@ -716,6 +757,18 @@ pub fn generate_poisons(
                         "Add explicit `None` input test.",
                     ),
                 ],
+                Language::Go => &[
+                    (
+                        "== nil",
+                        "!= nil",
+                        "Add explicit Go `nil` input validation test.",
+                    ),
+                    (
+                        "!= nil",
+                        "== nil",
+                        "Add non-nil error/pointer handling Go test.",
+                    ),
+                ],
             };
             for (pat, repl, hint) in b4_patterns {
                 if let Some(pos) = code_line.find(pat) {
@@ -760,7 +813,7 @@ pub fn generate_poisons(
         // --- Category A2: Logical Operator Inversion ---
         let logic_ops: &[(&str, &str)] = match lang {
             Language::Python => &[(" and ", " or "), (" or ", " and ")],
-            Language::TypeScript | Language::JavaScript | Language::Rust => {
+            Language::TypeScript | Language::JavaScript | Language::Rust | Language::Go => {
                 &[(" && ", " || "), (" || ", " && ")]
             }
         };
@@ -835,8 +888,8 @@ pub fn generate_poisons(
                     }
                 }
             }
-            Language::Rust => {
-                if trimmed == "return true;" || trimmed == "true" {
+            Language::Rust | Language::Go => {
+                if trimmed == "return true;" || trimmed == "return true" || trimmed == "true" {
                     if let Some(pos) = line_no_nl.rfind("true") {
                         push_poison(
                             PoisonCategory::BooleanFlip,
@@ -883,14 +936,37 @@ pub fn generate_poisons(
         line_start_byte += raw_line.len();
     }
 
-    poisons.sort_by(|a, b| {
+    // Merge real tree-sitter AST poisons (handles multi-line expressions, generics, and Go accurately),
+    // deduplicate by `(byte_start, byte_end, poisoned_snippet)` keeping highest-priority category,
+    // and pre-filter syntax-stillborn mutants BEFORE sandbox execution!
+    let ast_poisons =
+        crate::ast_mutators::generate_ast_poisons(rel_path, source, lang, allowed_lines);
+    let mut best_by_span: std::collections::HashMap<(usize, usize, String), PoisonMutant> =
+        std::collections::HashMap::with_capacity(poisons.len() + ast_poisons.len());
+    for m in poisons.into_iter().chain(ast_poisons.into_iter()) {
+        let key = (m.byte_start, m.byte_end, m.poisoned_snippet.clone());
+        match best_by_span.get(&key) {
+            Some(existing) if existing.category.priority_rank() <= m.category.priority_rank() => {}
+            _ => {
+                best_by_span.insert(key, m);
+            }
+        }
+    }
+    let mut merged: Vec<PoisonMutant> = crate::ast_mutators::filter_syntax_valid_poisons(
+        rel_path,
+        source,
+        lang,
+        best_by_span.into_values().collect(),
+    );
+
+    merged.sort_by(|a, b| {
         a.category
             .priority_rank()
             .cmp(&b.category.priority_rank())
             .then_with(|| a.line.cmp(&b.line))
             .then_with(|| a.byte_start.cmp(&b.byte_start))
     });
-    poisons
+    merged
 }
 
 #[cfg(test)]

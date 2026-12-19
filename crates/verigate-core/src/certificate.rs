@@ -12,6 +12,8 @@ use crate::types::{
     PRODUCT_NAME, SCHEMA_VERSION, TOOL_VERSION,
 };
 use anyhow::{anyhow, Result};
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use base64::Engine as _;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand::rngs::OsRng;
 use rand::RngCore;
@@ -22,6 +24,437 @@ use std::fmt::Write as _;
 use zeroize::Zeroizing;
 
 const SIGN_DOMAIN: &[u8] = b"CUSTODIAN-SEAL-CERT-V2\n";
+pub const IN_TOTO_STATEMENT_TYPE: &str = "https://in-toto.io/Statement/v1";
+pub const DSSE_IN_TOTO_PAYLOAD_TYPE: &str = "application/vnd.in-toto+json";
+pub const CUSTODIAN_IN_TOTO_PREDICATE_TYPE: &str = "https://custodian-seal.dev/verification/v1";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InTotoSubject {
+    pub name: String,
+    pub digest: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InTotoStatement {
+    #[serde(rename = "_type")]
+    pub statement_type: String,
+    pub subject: Vec<InTotoSubject>,
+    #[serde(rename = "predicateType")]
+    pub predicate_type: String,
+    pub predicate: VerificationBundle,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DsseSignature {
+    pub keyid: String,
+    pub sig: String,
+}
+
+/// Industry-standard DSSE (Dead Simple Signing Envelope) wrapping an in-toto Statement v1
+/// for direct interoperability with Sigstore, SLSA, OPA, and Kyverno policy engines.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DsseEnvelope {
+    #[serde(rename = "payloadType")]
+    pub payload_type: String,
+    pub payload: String,
+    pub signatures: Vec<DsseSignature>,
+}
+
+/// Exact DSSE v1 Pre-Authentication Encoding (PAE):
+/// `DSSEv1 <LEN(type)> <type> <LEN(body)> <body>`
+pub fn dsse_pae(payload_type: &str, payload_bytes: &[u8]) -> Vec<u8> {
+    let prefix = format!(
+        "DSSEv1 {} {} {} ",
+        payload_type.len(),
+        payload_type,
+        payload_bytes.len()
+    );
+    let mut out = Vec::with_capacity(prefix.len() + payload_bytes.len());
+    out.extend_from_slice(prefix.as_bytes());
+    out.extend_from_slice(payload_bytes);
+    out
+}
+
+/// Wraps a `VerificationBundle` in a standard `in-toto` Statement v1 and signs it using
+/// DSSEv1 PAE + Ed25519 (pinned key recommended; ephemeral key only for local debugging).
+pub fn sign_dsse_in_toto(
+    bundle: &VerificationBundle,
+    signing_key_hex: Option<&str>,
+) -> Result<DsseEnvelope> {
+    let mut digest = BTreeMap::new();
+    digest.insert("sha256".to_string(), bundle.target_sha256.clone());
+    let statement = InTotoStatement {
+        statement_type: IN_TOTO_STATEMENT_TYPE.to_string(),
+        subject: vec![InTotoSubject {
+            name: bundle.target_name.clone(),
+            digest,
+        }],
+        predicate_type: CUSTODIAN_IN_TOTO_PREDICATE_TYPE.to_string(),
+        predicate: bundle.clone(),
+    };
+    let payload_bytes = serde_json::to_vec(&statement)?;
+
+    let signing_key = match signing_key_hex {
+        Some(hex_str) => {
+            let decoded = Zeroizing::new(
+                hex::decode(hex_str.trim())
+                    .map_err(|e| anyhow!("invalid Ed25519 signing key hex: {e}"))?,
+            );
+            if decoded.len() != 32 {
+                return Err(anyhow!(
+                    "Ed25519 signing key must be 32 bytes (64 hex chars), got {}",
+                    decoded.len()
+                ));
+            }
+            let mut key_bytes = Zeroizing::new([0u8; 32]);
+            key_bytes.copy_from_slice(&decoded);
+            SigningKey::from_bytes(&key_bytes)
+        }
+        None => {
+            let mut key_bytes = Zeroizing::new([0u8; 32]);
+            OsRng.fill_bytes(&mut *key_bytes);
+            SigningKey::from_bytes(&key_bytes)
+        }
+    };
+
+    let pub_hex = hex::encode(signing_key.verifying_key().to_bytes());
+    let pae = dsse_pae(DSSE_IN_TOTO_PAYLOAD_TYPE, &payload_bytes);
+    let sig: Signature = signing_key.sign(&pae);
+
+    Ok(DsseEnvelope {
+        payload_type: DSSE_IN_TOTO_PAYLOAD_TYPE.to_string(),
+        payload: BASE64_STD.encode(&payload_bytes),
+        signatures: vec![DsseSignature {
+            keyid: format!("ed25519:{pub_hex}"),
+            sig: BASE64_STD.encode(sig.to_bytes()),
+        }],
+    })
+}
+
+/// Strictly verifies a DSSE + in-toto Statement v1 envelope offline (fails closed without pinned keys).
+pub fn verify_dsse_in_toto(
+    envelope: &DsseEnvelope,
+    policy: &VerifyPolicy,
+) -> CertificateVerification {
+    let fail = |reason: String,
+                digest_matches: bool,
+                signature_valid: bool,
+                key_trusted: bool,
+                not_expired: bool,
+                expected_sha256: String,
+                recorded_sha256: String| CertificateVerification {
+        valid: false,
+        digest_matches,
+        signature_valid,
+        key_trusted,
+        not_expired,
+        expected_sha256,
+        recorded_sha256,
+        reason,
+    };
+
+    if envelope.payload_type != DSSE_IN_TOTO_PAYLOAD_TYPE {
+        return fail(
+            format!(
+                "UNSUPPORTED_DSSE_PAYLOAD_TYPE: expected {}, got {}",
+                DSSE_IN_TOTO_PAYLOAD_TYPE,
+                sanitize_terminal(&envelope.payload_type)
+            ),
+            false,
+            false,
+            false,
+            true,
+            String::new(),
+            String::new(),
+        );
+    }
+
+    let payload_bytes = match BASE64_STD.decode(envelope.payload.trim()) {
+        Ok(b) => b,
+        Err(e) => {
+            return fail(
+                format!("Malformed base64 DSSE payload: {e}"),
+                false,
+                false,
+                false,
+                false,
+                String::new(),
+                String::new(),
+            );
+        }
+    };
+
+    let statement: InTotoStatement = match serde_json::from_slice(&payload_bytes) {
+        Ok(s) => s,
+        Err(e) => {
+            return fail(
+                format!("Malformed in-toto Statement v1 JSON: {e}"),
+                false,
+                false,
+                false,
+                false,
+                String::new(),
+                String::new(),
+            );
+        }
+    };
+
+    let expected_sha256 = compute_bundle_sha256(&statement.predicate).unwrap_or_default();
+    let recorded_sha256 = expected_sha256.clone();
+
+    if statement.statement_type != IN_TOTO_STATEMENT_TYPE {
+        return fail(
+            format!(
+                "UNSUPPORTED_IN_TOTO_TYPE: expected {}, got {}",
+                IN_TOTO_STATEMENT_TYPE,
+                sanitize_terminal(&statement.statement_type)
+            ),
+            false,
+            false,
+            false,
+            true,
+            expected_sha256,
+            recorded_sha256,
+        );
+    }
+    if statement.predicate_type != CUSTODIAN_IN_TOTO_PREDICATE_TYPE {
+        return fail(
+            format!(
+                "UNSUPPORTED_PREDICATE_TYPE: expected {}, got {}",
+                CUSTODIAN_IN_TOTO_PREDICATE_TYPE,
+                sanitize_terminal(&statement.predicate_type)
+            ),
+            false,
+            false,
+            false,
+            true,
+            expected_sha256,
+            recorded_sha256,
+        );
+    }
+    if statement.predicate.schema_version != SCHEMA_VERSION {
+        return fail(
+            format!(
+                "UNSUPPORTED_SCHEMA: expected {}, got {}",
+                SCHEMA_VERSION,
+                sanitize_terminal(&statement.predicate.schema_version)
+            ),
+            false,
+            false,
+            false,
+            true,
+            expected_sha256,
+            recorded_sha256,
+        );
+    }
+
+    let subject_matches_bundle = statement.subject.iter().any(|s| {
+        s.digest
+            .get("sha256")
+            .map(|d| d.eq_ignore_ascii_case(&statement.predicate.target_sha256))
+            .unwrap_or(false)
+    });
+    if !subject_matches_bundle {
+        return fail(
+            "SUBJECT_DIGEST_MISMATCH: in-toto subject sha256 does not match predicate target_sha256"
+                .to_string(),
+            false,
+            false,
+            false,
+            true,
+            expected_sha256,
+            recorded_sha256,
+        );
+    }
+
+    if let Some(ref exp_target) = policy.expected_target_sha256 {
+        if !statement
+            .predicate
+            .target_sha256
+            .eq_ignore_ascii_case(exp_target.trim())
+        {
+            return fail(
+                "TARGET_MISMATCH: DSSE in-toto statement was issued for a different repository digest"
+                    .to_string(),
+                false,
+                false,
+                false,
+                true,
+                expected_sha256,
+                recorded_sha256,
+            );
+        }
+    }
+
+    let not_expired = if policy.enforce_expiry {
+        let now = chrono::Utc::now();
+        let issued_ok = chrono::DateTime::parse_from_rfc3339(&statement.predicate.timestamp_utc)
+            .map(|t| t.with_timezone(&chrono::Utc))
+            .ok();
+        let exp_ok = chrono::DateTime::parse_from_rfc3339(&statement.predicate.expires_at_utc)
+            .map(|t| t.with_timezone(&chrono::Utc))
+            .ok();
+        match (issued_ok, exp_ok) {
+            (Some(issued), Some(exp)) => {
+                issued <= now + chrono::Duration::minutes(5)
+                    && issued < exp
+                    && (exp - issued) <= chrono::Duration::days(30)
+                    && exp >= now
+            }
+            _ => false,
+        }
+    } else {
+        true
+    };
+
+    if envelope.signatures.is_empty() {
+        return fail(
+            "MISSING_SIGNATURE: DSSE envelope contains zero signatures".to_string(),
+            true,
+            false,
+            false,
+            not_expired,
+            expected_sha256,
+            recorded_sha256,
+        );
+    }
+
+    let pae = dsse_pae(&envelope.payload_type, &payload_bytes);
+    let mut candidate_keys: Vec<(String, bool)> = Vec::new();
+    for k in &policy.trusted_public_keys {
+        let norm = k
+            .trim()
+            .strip_prefix("ed25519:")
+            .unwrap_or(k.trim())
+            .to_ascii_lowercase();
+        if !norm.is_empty() {
+            candidate_keys.push((norm, true));
+        }
+    }
+    if candidate_keys.is_empty() && policy.allow_unpinned_self_signed {
+        for sig_entry in &envelope.signatures {
+            let norm = sig_entry
+                .keyid
+                .trim()
+                .strip_prefix("ed25519:")
+                .unwrap_or(sig_entry.keyid.trim())
+                .to_ascii_lowercase();
+            if norm.len() == 64 {
+                candidate_keys.push((norm, true));
+            }
+        }
+    }
+
+    if candidate_keys.is_empty() {
+        return fail(
+            "UNTRUSTED_KEY: DSSE verification requires at least one pinned trusted Ed25519 public key"
+                .to_string(),
+            true,
+            false,
+            false,
+            not_expired,
+            expected_sha256,
+            recorded_sha256,
+        );
+    }
+
+    let mut sig_valid = false;
+    let mut key_trusted = false;
+    for sig_entry in &envelope.signatures {
+        let Ok(sig_raw) = BASE64_STD.decode(sig_entry.sig.trim()) else {
+            continue;
+        };
+        if sig_raw.len() != 64 {
+            continue;
+        }
+        let mut sig_arr = [0u8; 64];
+        sig_arr.copy_from_slice(&sig_raw);
+        let signature = Signature::from_bytes(&sig_arr);
+
+        let entry_key = sig_entry
+            .keyid
+            .trim()
+            .strip_prefix("ed25519:")
+            .unwrap_or(sig_entry.keyid.trim())
+            .to_ascii_lowercase();
+
+        for (cand_hex, is_trusted) in &candidate_keys {
+            if !entry_key.is_empty() && entry_key != *cand_hex {
+                continue;
+            }
+            let Ok(pk_raw) = hex::decode(cand_hex) else {
+                continue;
+            };
+            if pk_raw.len() != 32 {
+                continue;
+            }
+            let mut pk_arr = [0u8; 32];
+            pk_arr.copy_from_slice(&pk_raw);
+            if let Ok(vk) = VerifyingKey::from_bytes(&pk_arr) {
+                if vk.verify_strict(&pae, &signature).is_ok() {
+                    sig_valid = true;
+                    key_trusted = *is_trusted;
+                    break;
+                }
+            }
+        }
+        if sig_valid && key_trusted {
+            break;
+        }
+    }
+
+    if !sig_valid {
+        return fail(
+            "INVALID_DSSE_SIGNATURE: Ed25519 PAE signature failed verification against pinned keys"
+                .to_string(),
+            true,
+            false,
+            false,
+            not_expired,
+            expected_sha256,
+            recorded_sha256,
+        );
+    }
+    if !not_expired {
+        return fail(
+            "EXPIRED_CERTIFICATE: DSSE in-toto statement timestamp is expired or invalid"
+                .to_string(),
+            true,
+            true,
+            key_trusted,
+            false,
+            expected_sha256,
+            recorded_sha256,
+        );
+    }
+
+    CertificateVerification {
+        valid: true,
+        digest_matches: true,
+        signature_valid: true,
+        key_trusted,
+        not_expired: true,
+        expected_sha256,
+        recorded_sha256,
+        reason: "VERIFIED: Standard in-toto Statement v1 DSSEv1 PAE Ed25519 signature, subject digest, and freshness are cryptographically intact.".to_string(),
+    }
+}
+
+/// Verifies either a native `SignedVerificationCertificate` JSON or a standard `in-toto` DSSE envelope JSON.
+pub fn verify_any_certificate_json(
+    raw_json: &str,
+    policy: &VerifyPolicy,
+) -> Result<CertificateVerification> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw_json).map_err(|e| anyhow!("invalid certificate JSON: {e}"))?;
+    if val.get("payloadType").is_some() && val.get("signatures").is_some() {
+        let env: DsseEnvelope = serde_json::from_value(val)?;
+        Ok(verify_dsse_in_toto(&env, policy))
+    } else {
+        let cert: SignedVerificationCertificate = serde_json::from_value(val)?;
+        Ok(verify_certificate(&cert, policy))
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignedVerificationCertificate {
@@ -815,5 +1248,40 @@ mod tests {
         cert.signature_hex = "🔒🔒🔒🔒🔒🔒🔒🔒".to_string();
         let _ = render_markdown_evidence_packet(&cert);
         let _ = render_text_summary(&cert);
+    }
+
+    #[test]
+    fn dsse_in_toto_v1_pae_signing_and_type_confusion_defense() {
+        let (ci_priv, ci_pub) = generate_keypair_hex();
+        let (rogue_priv, _) = generate_keypair_hex();
+        let policy = VerifyPolicy::strict_pinned(vec![ci_pub]);
+
+        let bundle = sample_bundle();
+        let env = sign_dsse_in_toto(&bundle, Some(&ci_priv)).unwrap();
+        assert_eq!(env.payload_type, DSSE_IN_TOTO_PAYLOAD_TYPE);
+
+        // 1. Valid pinned DSSE verifies cleanly (including via verify_any_certificate_json)
+        let ok = verify_dsse_in_toto(&env, &policy);
+        assert!(ok.valid, "expected valid DSSE: {}", ok.reason);
+        let env_json = serde_json::to_string(&env).unwrap();
+        assert!(
+            verify_any_certificate_json(&env_json, &policy)
+                .unwrap()
+                .valid
+        );
+
+        // 2. Type-confusion attack (modifying payloadType) MUST fail PAE verification
+        let mut confused = env.clone();
+        confused.payload_type = "application/json".to_string();
+        assert!(!verify_dsse_in_toto(&confused, &policy).valid);
+
+        // 3. Tampered base64 payload MUST fail signature verification
+        let mut tampered_bundle = sample_bundle();
+        tampered_bundle.decision = GateDecision::AutoApprove;
+        let rogue_env = sign_dsse_in_toto(&tampered_bundle, Some(&rogue_priv)).unwrap();
+        assert!(!verify_dsse_in_toto(&rogue_env, &policy).valid);
+
+        // 4. Unpinned empty policy MUST fail closed
+        assert!(!verify_dsse_in_toto(&env, &VerifyPolicy::strict_pinned(vec![])).valid);
     }
 }

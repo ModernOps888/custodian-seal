@@ -155,8 +155,23 @@ fn static_rules() -> &'static [StaticRule] {
                 id: "VG-SEC-004",
                 category: "security_tls",
                 severity: Severity::High,
-                regex: Regex::new(r"verify\s*=\s*False|NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['\x22]0['\x22]|danger_accept_invalid_certs\s*\(\s*true\s*\)")
-                    .expect("valid VG-SEC-004 regex"),
+                regex: Regex::new(r"verify\s*=\s*False|danger_accept_invalid_certs\s*\(\s*true\s*\)")
+                    .expect("valid VG-SEC-004 code regex"),
+                extensions: &["py", "ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "rs"],
+                match_dotfiles: &[],
+                target: ScanTarget::CodeOnly,
+                multiline_file_scan: false,
+                message: "TLS certificate verification explicitly disabled (CWE-295)",
+                remediation: "Re-enable strict TLS certificate validation.",
+                skip_test_files: false,
+                only_test_files: false,
+            },
+            StaticRule {
+                id: "VG-SEC-004",
+                category: "security_tls",
+                severity: Severity::High,
+                regex: Regex::new(r"NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['\x22]0['\x22]")
+                    .expect("valid VG-SEC-004 env regex"),
                 extensions: &["py", "ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "rs"],
                 match_dotfiles: &[],
                 target: ScanTarget::CommentStripped,
@@ -304,6 +319,7 @@ fn is_benign_placeholder_secret(raw_line: &str) -> bool {
     let up = raw_line.to_ascii_uppercase();
     up.contains("YOUR_")
         || up.contains("EXAMPLE_")
+        || up.contains("AKIAIOSFODNN7EXAMPLE")
         || up.contains("CHANGE_ME")
         || up.contains("PLACEHOLDER")
         || up.contains("REDACTED")

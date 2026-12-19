@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod ast_mutators;
 pub mod diff;
 pub mod mutators;
 pub mod runner;

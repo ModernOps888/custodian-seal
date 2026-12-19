@@ -128,6 +128,7 @@ pub fn is_test_path(path: &str) -> bool {
         || file_name == "tests.py"
         || file_name.ends_with("_test.py")
         || file_name.ends_with("_test.rs")
+        || file_name.ends_with("_test.go")
     {
         return true;
     }
