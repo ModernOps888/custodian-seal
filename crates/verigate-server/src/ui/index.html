@@ -107,19 +107,22 @@
               <p id="banner-explain">Custodian Seal checks static security rules, audits test edge-case coverage, injects real sleeper bugs in isolated sandboxes, and signs the evidence with Ed25519.</p>
             </div>
           </div>
-          <div class="vb-meta">
-            <span class="mono" id="banner-target">No target loaded</span>
-            <span class="mono" id="banner-timestamp"></span>
+          <div class="vb-right">
+            <div class="vb-meta">
+              <span class="mono" id="banner-target">No target loaded</span>
+              <span class="mono" id="banner-timestamp"></span>
+            </div>
+            <button type="button" class="btn-signoff-trigger" id="btn-toggle-signoff" hidden aria-expanded="false" aria-controls="human-review-panel" title="Optional: issue a signed in-toto DSSE human approval or rejection for regulated CI or audit trails">Human Sign-Off</button>
           </div>
         </section>
 
-        <!-- HUMAN REVIEW & CRYPTOGRAPHIC SIGN-OFF PANEL -->
+        <!-- OPTIONAL HUMAN REVIEW & CRYPTOGRAPHIC SIGN-OFF DRAWER -->
         <section class="human-review-panel" id="human-review-panel" hidden aria-live="polite">
           <div id="human-review-form-wrap" hidden>
             <div class="hr-head">
               <div>
-                <strong class="hr-title">Human Sign-Off Required (in-toto DSSE Attestation)</strong>
-                <p class="hr-sub" id="hr-form-sub">Inspect the findings, obligations, and kill ledger below, then sign an Ed25519 human-approval attestation bound to this exact certificate SHA-256. AI agents cannot invoke this over MCP.</p>
+                <strong class="hr-title">Optional Human Sign-Off (in-toto DSSE Attestation)</strong>
+                <p class="hr-sub" id="hr-form-sub">Not required for normal local merges. Sign an Ed25519 approval or rejection bound to this exact certificate SHA-256 when you need a verifiable review artifact (AI agents cannot call this over MCP).</p>
               </div>
               <span class="mono count-chip" id="hr-bound-sha">Cert: --</span>
             </div>

@@ -40,6 +40,7 @@ const state = {
   currentCert: null,
   currentDsse: null,
   currentApprovalRecord: null,
+  signOffDrawerOpen: false,
   currentMarkdown: "",
   currentSarif: null,
   currentSource: "",
@@ -315,11 +316,13 @@ function renderHumanReviewPanel(cert) {
   const formWrap = $("human-review-form-wrap");
   const receiptWrap = $("human-review-receipt-wrap");
   const statusBox = $("hr-status-msg");
+  const toggleBtn = $("btn-toggle-signoff");
   statusBox.hidden = true;
   statusBox.textContent = "";
 
   if (!cert || !cert.bundle) {
     panel.hidden = true;
+    if (toggleBtn) toggleBtn.hidden = true;
     return;
   }
 
@@ -330,6 +333,7 @@ function renderHumanReviewPanel(cert) {
   if (approvalRec && approvalRec.approval) {
     const a = approvalRec.approval;
     const isApproved = a.decision === "approved";
+    if (toggleBtn) toggleBtn.hidden = true;
     panel.hidden = false;
     panel.className = `human-review-panel ${isApproved ? "approved" : "rejected"}`;
     formWrap.hidden = true;
@@ -355,7 +359,12 @@ function renderHumanReviewPanel(cert) {
   }
 
   if (b.decision === "human_evidence_review" || b.decision === "HUMAN_EVIDENCE_REVIEW") {
-    panel.hidden = false;
+    if (toggleBtn) {
+      toggleBtn.hidden = false;
+      toggleBtn.setAttribute("aria-expanded", state.signOffDrawerOpen ? "true" : "false");
+      toggleBtn.textContent = state.signOffDrawerOpen ? "Hide Sign-Off" : "Human Sign-Off";
+    }
+    panel.hidden = !state.signOffDrawerOpen;
     panel.className = "human-review-panel";
     formWrap.hidden = false;
     receiptWrap.hidden = true;
@@ -367,6 +376,7 @@ function renderHumanReviewPanel(cert) {
     return;
   }
 
+  if (toggleBtn) toggleBtn.hidden = true;
   panel.hidden = true;
 }
 
@@ -484,6 +494,7 @@ function renderPoisonTable() {
 
 function renderCertificate(cert, markdown, sarif, dsse, meta) {
   state.currentCert = cert;
+  state.signOffDrawerOpen = Boolean(meta && meta.openSignOff);
   state.currentDsse = dsse || null;
   state.currentMarkdown = markdown || "";
   state.currentSarif = sarif || null;
@@ -508,7 +519,7 @@ function renderCertificate(cert, markdown, sarif, dsse, meta) {
       ? `Blocked ${b.target_name} (${b.trust_score}/100): ${findings.length} finding(s) require fixes before merge (blocked runs cannot be human-approved).`
       : tone === "pass"
       ? `Approved ${b.target_name} (${b.trust_score}/100): All static, oracle, and autopoisoning gates passed.`
-      : `Ready for Human Review on ${b.target_name} (${b.trust_score}/100): Zero blockers; ${formatTierShort(b.risk_tier)} requires human sign-off below.`;
+      : `Zero blockers on ${b.target_name} (${b.trust_score}/100): Safe for normal PR review; optional DSSE sign-off available.`;
   $("banner-explain").textContent = firstReason;
   const commitTag = b.git_commit_sha ? ` | Commit: ${b.git_commit_sha.slice(0, 8)}` : "";
   $("banner-target").textContent = `Target: ${b.target_name}${commitTag} | Source: ${state.currentSource.toUpperCase()}`;
@@ -917,6 +928,7 @@ function renderLedgerTable() {
       renderCertificate(entry.certificate, "", null, null, {
         source: entry.source,
         timestamp: entry.recorded_at_utc,
+        openSignOff: needsHuman,
       });
       switchView("workbench");
     });
@@ -1152,6 +1164,13 @@ document.addEventListener("DOMContentLoaded", () => {
     if (ev.key === "Enter") {
       ev.preventDefault();
       addWorkspacePath($("input-add-workspace-path").value);
+    }
+  });
+  $("btn-toggle-signoff").addEventListener("click", () => {
+    state.signOffDrawerOpen = !state.signOffDrawerOpen;
+    renderHumanReviewPanel(state.currentCert);
+    if (state.signOffDrawerOpen) {
+      $("input-review-note").focus();
     }
   });
   $("btn-human-approve").addEventListener("click", () => submitHumanDecision("approved"));

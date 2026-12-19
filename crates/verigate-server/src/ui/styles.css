@@ -414,6 +414,37 @@ kbd {
   color: var(--slate);
 }
 
+.vb-right {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-shrink: 0;
+}
+
+.btn-signoff-trigger {
+  background: var(--plate);
+  color: var(--ink);
+  border: 1px solid var(--brass);
+  border-radius: 4px;
+  padding: 7px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.btn-signoff-trigger:hover {
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+
+.btn-signoff-trigger[aria-expanded="true"] {
+  background: var(--ink);
+  color: #ffffff;
+  border-color: var(--ink);
+}
+
 /* 4 Primary Precision Dials */
 .dials-grid {
   display: grid;
