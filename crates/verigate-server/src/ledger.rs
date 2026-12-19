@@ -5,12 +5,14 @@
 
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use verigate_core::{GateDecision, SignedVerificationCertificate};
+use verigate_core::{
+    DsseEnvelope, GateDecision, HumanApprovalAttestation, SignedVerificationCertificate,
+};
 
 const MAX_LEDGER_LINES_RETURNED: usize = 100;
 const MAX_LEDGER_LINE_BYTES: usize = 512 * 1024;
@@ -60,9 +62,16 @@ pub struct DogfoodMetrics {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LedgerEntry {
-    pub source: String, // "cli" | "mcp" | "gui" | "incident_lab"
+    pub source: String, // "cli" | "mcp" | "gui" | "gui_github" | "incident_lab"
     pub recorded_at_utc: String,
     pub certificate: SignedVerificationCertificate,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalRecord {
+    pub recorded_at_utc: String,
+    pub approval: HumanApprovalAttestation,
+    pub dsse: DsseEnvelope,
 }
 
 #[derive(Debug, Clone)]
@@ -94,6 +103,117 @@ impl RunLedger {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn approvals_path(&self) -> PathBuf {
+        self.path.with_file_name("approvals.jsonl")
+    }
+
+    pub fn append_approval(
+        &self,
+        approval: &HumanApprovalAttestation,
+        dsse: &DsseEnvelope,
+    ) -> Result<ApprovalRecord> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| anyhow!("run ledger mutex poisoned"))?;
+
+        let app_path = self.approvals_path();
+        if let Some(parent) = app_path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("creating approvals dir {}", parent.display()))?;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&app_path) {
+            if meta.file_type().is_symlink() {
+                return Err(anyhow!(
+                    "refusing to write approvals through symlink {}",
+                    app_path.display()
+                ));
+            }
+        }
+        let record = ApprovalRecord {
+            recorded_at_utc: chrono::Utc::now().to_rfc3339(),
+            approval: approval.clone(),
+            dsse: dsse.clone(),
+        };
+        let line = serde_json::to_string(&record)?;
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&app_path)
+            .with_context(|| format!("opening approvals {}", app_path.display()))?;
+        writeln!(file, "{line}")?;
+        file.flush()?;
+        Ok(record)
+    }
+
+    pub fn list_approvals(&self, limit: usize) -> Vec<ApprovalRecord> {
+        let cap = limit.clamp(1, MAX_LEDGER_LINES_RETURNED);
+        let Ok(file) = fs::File::open(self.approvals_path()) else {
+            return Vec::new();
+        };
+        let reader = BufReader::new(file);
+        let mut out = Vec::new();
+        for line in reader.lines().map_while(Result::ok) {
+            if line.len() > MAX_LEDGER_LINE_BYTES || line.trim().is_empty() {
+                continue;
+            }
+            if let Ok(parsed) = serde_json::from_str::<ApprovalRecord>(&line) {
+                out.push(parsed);
+            }
+        }
+        out.reverse();
+        out.truncate(cap);
+        out
+    }
+
+    /// Returns a map from `certificate_sha256` -> latest `ApprovalRecord`.
+    pub fn approvals_by_cert_sha(&self) -> HashMap<String, ApprovalRecord> {
+        let Ok(file) = fs::File::open(self.approvals_path()) else {
+            return HashMap::new();
+        };
+        let reader = BufReader::new(file);
+        let mut map = HashMap::new();
+        for line in reader.lines().map_while(Result::ok) {
+            if line.len() > MAX_LEDGER_LINE_BYTES || line.trim().is_empty() {
+                continue;
+            }
+            if let Ok(parsed) = serde_json::from_str::<ApprovalRecord>(&line) {
+                map.insert(parsed.approval.certificate_sha256.clone(), parsed);
+            }
+        }
+        map
+    }
+
+    /// Looks up a persisted verification certificate by its exact `bundle_sha256`.
+    pub fn find_certificate_by_sha256(
+        &self,
+        bundle_sha256: &str,
+    ) -> Option<SignedVerificationCertificate> {
+        let target = bundle_sha256.trim();
+        if target.is_empty() {
+            return None;
+        }
+        let file = fs::File::open(&self.path).ok()?;
+        let reader = BufReader::new(file);
+        let mut found = None;
+        for line in reader.lines().map_while(Result::ok) {
+            if line.len() > MAX_LEDGER_LINE_BYTES || line.trim().is_empty() {
+                continue;
+            }
+            if let Ok(entry) = serde_json::from_str::<LedgerEntry>(&line) {
+                if entry.certificate.bundle_sha256.eq_ignore_ascii_case(target) {
+                    found = Some(entry.certificate);
+                }
+            }
+        }
+        found
     }
 
     pub fn append(&self, source: &str, cert: &SignedVerificationCertificate) -> Result<()> {
@@ -220,8 +340,8 @@ impl RunLedger {
             metrics.real_runs_total += 1;
             match entry.source.as_str() {
                 "mcp" => metrics.mcp_runs += 1,
-                "cli" => metrics.cli_runs += 1,
-                "gui" => metrics.gui_runs += 1,
+                "cli" | "cli_github" => metrics.cli_runs += 1,
+                "gui" | "gui_github" => metrics.gui_runs += 1,
                 _ => {}
             }
             if !entry.certificate.ephemeral_key {

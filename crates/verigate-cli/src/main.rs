@@ -10,15 +10,17 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use verigate_autopoison::{parse_unified_diff, run_autopoisoning, AutopoisonConfig};
 use verigate_core::{
-    build_escalation_ticket, derive_public_key_hex, generate_keypair_hex,
+    build_escalation_ticket, build_human_approval, derive_public_key_hex, generate_keypair_hex,
     render_markdown_evidence_packet, render_sarif, render_text_summary, sanitize_pr_metadata,
-    sign_dsse_in_toto, verify_any_certificate_json, EscalationKind, GateDecision, VerifyPolicy,
+    sign_dsse_in_toto, sign_human_approval_dsse, verify_any_certificate_json, EscalationKind,
+    GateDecision, HumanReviewDecision, SignedVerificationCertificate, VerifyPolicy,
 };
 use verigate_oracle::run_differential_fuzz;
 use verigate_sandbox::{SandboxBackend, SandboxConfig};
 use verigate_server::{
+    clone_github_ephemeral, looks_like_github_target, parse_github_target,
     run_all_enterprise_incidents, run_verification_pipeline, serve_cockpit, CockpitConfig,
-    RunLedger, VerifyOptions,
+    RunLedger, VerifyOptions, WorkspaceRegistry,
 };
 use zeroize::Zeroizing;
 
@@ -84,10 +86,23 @@ impl From<EscalationKindArg> for EscalationKind {
 }
 
 #[derive(Subcommand)]
+enum WorkspaceAction {
+    /// Register a local repository directory into ~/.custodian-seal/workspaces.json
+    Add { path: PathBuf },
+    /// Remove a repository directory from ~/.custodian-seal/workspaces.json
+    Remove { path: PathBuf },
+    /// List configured workspaces and denied roots
+    List,
+    /// Hard-block a directory (and its subdirectories) from GUI/CLI/MCP verification
+    Deny { path: PathBuf },
+}
+
+#[derive(Subcommand)]
 enum Commands {
-    /// Run full risk-tiered verification pipeline and emit a signed Ed25519 certificate
+    /// Run full risk-tiered verification pipeline on a local directory or public GitHub URL and emit a signed Ed25519 certificate
     Verify {
-        repo: PathBuf,
+        /// Local repository path OR public GitHub URL (https://github.com/owner/repo, /tree/ref, /pull/N)
+        repo: String,
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
         #[arg(long)]
@@ -203,21 +218,61 @@ enum Commands {
         /// Unsafe override: allow binding to a non-loopback interface (disables loopback Host check)
         #[arg(long)]
         allow_remote_unsafe: bool,
-        /// Allowed workspace root directory(s) (defaults to current working directory)
+        /// Allowed workspace root directory(s) (merged with ~/.custodian-seal/workspaces.json unless --lock-workspaces)
         #[arg(long)]
         workspace_root: Vec<PathBuf>,
+        /// Hard-excluded directory(s) that can never be verified or added via GUI
+        #[arg(long)]
+        deny_root: Vec<PathBuf>,
+        /// Disable dynamic workspace registry loading/additions over GUI (CLI --workspace-root only)
+        #[arg(long)]
+        lock_workspaces: bool,
         #[arg(long)]
         signing_key_file: Option<PathBuf>,
     },
     /// Start hardened JSON-RPC 2.0 stdio MCP server for Antigravity / Claude Code / Codex / Cursor
     Mcp {
-        /// Allowed workspace root directory(s) (defaults to current working directory)
+        /// Allowed workspace root directory(s) (merged with ~/.custodian-seal/workspaces.json unless --lock-workspaces)
         #[arg(long)]
         workspace_root: Vec<PathBuf>,
+        /// Hard-excluded directory(s) that can never be verified over MCP
+        #[arg(long)]
+        deny_root: Vec<PathBuf>,
+        /// Freeze MCP strictly to CLI --workspace-root flags (ignore ~/.custodian-seal/workspaces.json)
+        #[arg(long)]
+        lock_workspaces: bool,
         #[arg(long)]
         signing_key_file: Option<PathBuf>,
         #[arg(long)]
         trusted_pubkey: Vec<String>,
+    },
+    /// Manage persistent local workspaces and denied roots (~/.custodian-seal/workspaces.json)
+    Workspace {
+        #[command(subcommand)]
+        action: WorkspaceAction,
+    },
+    /// Sign an in-toto DSSE Human Review attestation (APPROVED or REJECTED) bound to a verified certificate
+    Approve {
+        /// Path to a Custodian Seal certificate JSON file (omit if using --cert-sha256 from ledger)
+        #[arg(long)]
+        cert_file: Option<PathBuf>,
+        /// Certificate bundle_sha256 from ~/.custodian-seal/ledger.jsonl
+        #[arg(long)]
+        cert_sha256: Option<String>,
+        /// Human reviewer identifier (name or email)
+        #[arg(long)]
+        reviewer: String,
+        /// Required review rationale explaining the sign-off basis
+        #[arg(long)]
+        note: String,
+        /// Issue a REJECTED attestation instead of APPROVED
+        #[arg(long)]
+        reject: bool,
+        #[arg(long)]
+        signing_key_file: Option<PathBuf>,
+        /// Optional path to write the signed in-toto Statement v1 DSSE approval envelope
+        #[arg(long)]
+        dsse_out: Option<PathBuf>,
     },
     /// Execute all 9 live 2025-2026 Enterprise Incident Proofs (alias: bench)
     #[command(alias = "bench")]
@@ -369,7 +424,7 @@ fn run() -> Result<ExitCode> {
             fail_on_block,
         } => {
             let signing_key_hex = load_signing_key(signing_key_file.as_deref())?;
-            let opts = VerifyOptions {
+            let mut opts = VerifyOptions {
                 test_cmd: test_cmd.as_deref().map(split_shell_args).transpose()?,
                 diff_text: diff_file.as_deref().map(read_bounded_file).transpose()?,
                 pr_metadata_text: pr_metadata_file
@@ -385,8 +440,18 @@ fn run() -> Result<ExitCode> {
                 timeout_ms,
                 ..VerifyOptions::default()
             };
-            let (cert, _) = run_verification_pipeline(&repo, &opts)?;
-            let _ = RunLedger::new(RunLedger::default_path()).append("cli", &cert);
+            let (cert, ledger_source) = if looks_like_github_target(&repo) {
+                let target = parse_github_target(&repo)?;
+                let cloned = clone_github_ephemeral(&target)?;
+                opts.target_name_override = Some(cloned.display_name.clone());
+                opts.git_commit_sha_override = cloned.commit_sha.clone();
+                let (c, _) = run_verification_pipeline(&cloned.repo_path, &opts)?;
+                (c, "cli_github")
+            } else {
+                let (c, _) = run_verification_pipeline(Path::new(&repo), &opts)?;
+                (c, "cli")
+            };
+            let _ = RunLedger::new(RunLedger::default_path()).append(ledger_source, &cert);
 
             if let Some(p) = cert_out {
                 let bytes = serde_json::to_string_pretty(&cert)?;
@@ -569,13 +634,27 @@ fn run() -> Result<ExitCode> {
             port,
             allow_remote_unsafe,
             workspace_root,
+            deny_root,
+            lock_workspaces,
             signing_key_file,
         } => {
+            let reg_path = WorkspaceRegistry::default_path();
+            let reg = WorkspaceRegistry::new(reg_path.clone());
+            let (merged_check, _) =
+                reg.resolve_effective(&workspace_root, &deny_root, !lock_workspaces);
+            let cli_roots = if workspace_root.is_empty() && merged_check.is_empty() {
+                resolve_workspace_roots(workspace_root)?
+            } else {
+                workspace_root
+            };
             let cfg = CockpitConfig {
                 host,
                 port,
                 allow_remote_unsafe,
-                workspace_roots: resolve_workspace_roots(workspace_root)?,
+                workspace_roots: cli_roots,
+                denied_roots: deny_root,
+                workspace_registry_path: reg_path,
+                lock_workspaces,
                 ledger_path: RunLedger::default_path(),
                 signing_key_hex: load_signing_key(signing_key_file.as_deref())?,
             };
@@ -587,6 +666,8 @@ fn run() -> Result<ExitCode> {
         }
         Commands::Mcp {
             workspace_root,
+            deny_root,
+            lock_workspaces,
             signing_key_file,
             mut trusted_pubkey,
         } => {
@@ -606,13 +687,111 @@ fn run() -> Result<ExitCode> {
                     trusted_pubkey.push(derive_public_key_hex(sk)?);
                 }
             }
+            let reg_path = WorkspaceRegistry::default_path();
+            let reg = WorkspaceRegistry::new(reg_path.clone());
+            let (merged_check, _) =
+                reg.resolve_effective(&workspace_root, &deny_root, !lock_workspaces);
+            let cli_roots = if workspace_root.is_empty() && merged_check.is_empty() {
+                resolve_workspace_roots(workspace_root)?
+            } else {
+                workspace_root
+            };
             let cfg = mcp::McpConfig {
-                workspace_roots: resolve_workspace_roots(workspace_root)?,
+                workspace_roots: cli_roots,
+                denied_roots: deny_root,
+                workspace_registry_path: reg_path,
+                lock_workspaces,
                 ledger_path: RunLedger::default_path(),
                 signing_key_hex,
                 trusted_public_keys: trusted_pubkey,
             };
             mcp::serve_mcp_stdio(&cfg)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Workspace { action } => {
+            let reg = WorkspaceRegistry::new(WorkspaceRegistry::default_path());
+            match action {
+                WorkspaceAction::Add { path } => {
+                    let entry = reg.add_workspace(&path, &[])?;
+                    println!(
+                        "WORKSPACE_ADDED={} ({}) -> {}",
+                        entry.label,
+                        entry.path,
+                        reg.path().display()
+                    );
+                }
+                WorkspaceAction::Remove { path } => {
+                    let removed = reg.remove_workspace(&path)?;
+                    if removed {
+                        println!("WORKSPACE_REMOVED={}", path.display());
+                    } else {
+                        println!("WORKSPACE_NOT_FOUND={}", path.display());
+                    }
+                }
+                WorkspaceAction::Deny { path } => {
+                    let denied = reg.add_denied_root(&path)?;
+                    println!("DENIED_ROOT_ADDED={} -> {}", denied, reg.path().display());
+                }
+                WorkspaceAction::List => {
+                    let data = reg.load();
+                    println!("Registry: {}", reg.path().display());
+                    println!("Workspaces ({}):", data.workspaces.len());
+                    for w in &data.workspaces {
+                        println!("  - {}  ({})", w.label, w.path);
+                    }
+                    println!("Denied Roots ({}):", data.denied_roots.len());
+                    for d in &data.denied_roots {
+                        println!("  x {d}");
+                    }
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Approve {
+            cert_file,
+            cert_sha256,
+            reviewer,
+            note,
+            reject,
+            signing_key_file,
+            dsse_out,
+        } => {
+            let ledger = RunLedger::new(RunLedger::default_path());
+            let cert: SignedVerificationCertificate = match (cert_file, cert_sha256) {
+                (Some(p), _) => {
+                    let raw = read_bounded_file(&p)?;
+                    serde_json::from_str(&raw)
+                        .with_context(|| format!("parsing certificate JSON {}", p.display()))?
+                }
+                (None, Some(sha)) => ledger.find_certificate_by_sha256(&sha).ok_or_else(|| {
+                    anyhow!(
+                        "certificate `{sha}` not found in local run ledger {}",
+                        ledger.path().display()
+                    )
+                })?,
+                (None, None) => {
+                    return Err(anyhow!(
+                        "pass either --cert-file <path> or --cert-sha256 <bundle_sha256>"
+                    ));
+                }
+            };
+            let decision = if reject {
+                HumanReviewDecision::Rejected
+            } else {
+                HumanReviewDecision::Approved
+            };
+            let signing_key_hex = load_signing_key(signing_key_file.as_deref())?;
+            let approval = build_human_approval(&cert, &reviewer, decision, &note)?;
+            let dsse = sign_human_approval_dsse(
+                &approval,
+                signing_key_hex.as_deref().map(|s| s.as_str()),
+            )?;
+            let _ = ledger.append_approval(&approval, &dsse);
+            let dsse_json = serde_json::to_string_pretty(&dsse)?;
+            if let Some(out_path) = dsse_out {
+                write_artifact_nofollow(&out_path, dsse_json.as_bytes())?;
+            }
+            println!("{dsse_json}");
             Ok(ExitCode::SUCCESS)
         }
         Commands::Incidents { json } => {

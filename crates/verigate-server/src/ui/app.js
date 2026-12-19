@@ -34,8 +34,12 @@ const BLINDSPOT_AXES = [
 const state = {
   health: null,
   csrfToken: "",
+  targetMode: "local", // "local" | "github"
+  workspaces: [],
+  approvalsByCertSha: {},
   currentCert: null,
   currentDsse: null,
+  currentApprovalRecord: null,
   currentMarkdown: "",
   currentSarif: null,
   currentSource: "",
@@ -150,34 +154,269 @@ function setAssayMode(skipExec) {
   $("field-max-poisons").hidden = Boolean(skipExec);
 }
 
+function setTargetMode(mode) {
+  state.targetMode = mode === "github" ? "github" : "local";
+  const isGh = state.targetMode === "github";
+  $("target-local").classList.toggle("active", !isGh);
+  $("target-github").classList.toggle("active", isGh);
+  $("field-local-path").hidden = isGh;
+  $("field-github-url").hidden = !isGh;
+  $("input-repo-path").required = !isGh;
+  $("input-github-url").required = isGh;
+  $("target-mode-hint").textContent = isGh
+    ? "Shallow-clones any public GitHub repo, branch, or PR into a temporary directory with hooks, fsmonitor, and submodules disabled, then deletes it immediately."
+    : "Pick a configured workspace on the left or add a local folder with + Add. Runs completely offline on this machine.";
+}
+
 function highlightSelectedRepo(repoPath) {
   document.querySelectorAll(".repo-btn").forEach((btn) => {
     btn.classList.toggle("selected", btn.dataset.path === repoPath);
   });
 }
 
-function renderSidebarRepos(roots) {
+function showWorkspaceMsg(text, kind) {
+  const box = $("workspace-add-msg");
+  box.hidden = !text;
+  box.textContent = text || "";
+  box.className = kind ? `ws-drawer-msg ${kind}` : "ws-drawer-msg";
+}
+
+function renderSidebarRepos(workspaces) {
+  state.workspaces = Array.isArray(workspaces) ? workspaces : [];
   const container = $("sidebar-repo-list");
   container.replaceChildren();
-  if (!roots || roots.length === 0) {
-    container.appendChild(el("div", "repo-empty", "No workspace roots configured."));
+  if (state.workspaces.length === 0) {
+    container.appendChild(el("div", "repo-empty", "No workspaces configured yet. Click + Add above."));
     return;
   }
-  roots.forEach((rootPath, idx) => {
+  state.workspaces.forEach((ws, idx) => {
+    const rootPath = typeof ws === "string" ? ws : ws.path;
+    const label = typeof ws === "string" ? repoBaseName(ws) : ws.label || repoBaseName(ws.path);
+    const removable = typeof ws === "object" && Boolean(ws.removable);
+    const tagText = typeof ws === "object" && ws.source === "registry"
+      ? "saved"
+      : idx === 0
+      ? "default"
+      : "cli";
+
+    const row = el("div", "repo-row");
     const btn = el("button", "repo-btn");
     btn.type = "button";
     btn.dataset.path = rootPath;
     btn.title = rootPath;
-    btn.appendChild(el("span", null, repoBaseName(rootPath)));
-    btn.appendChild(el("span", "repo-tag", idx === 0 ? "default" : "select"));
+    btn.appendChild(el("span", null, label));
+    btn.appendChild(el("span", "repo-tag", tagText));
     btn.addEventListener("click", () => {
+      setTargetMode("local");
       $("input-repo-path").value = rootPath;
       highlightSelectedRepo(rootPath);
       switchView("workbench");
-      $("workbench-status").textContent = `Selected ${repoBaseName(rootPath)}. Click Run Precision Assay or press Ctrl+Enter.`;
+      const matchingRun = state.ledgerRuns.find(
+        (r) =>
+          r.source !== "incident_lab" &&
+          r.certificate &&
+          r.certificate.bundle &&
+          String(r.certificate.bundle.target_name || "").toLowerCase() === label.toLowerCase()
+      );
+      if (matchingRun) {
+        renderCertificate(matchingRun.certificate, "", null, null, {
+          source: matchingRun.source,
+          timestamp: matchingRun.recorded_at_utc,
+        });
+      }
+      $("workbench-status").textContent = `Selected ${label}. Click Run Precision Assay or press Ctrl+Enter.`;
     });
-    container.appendChild(btn);
+    row.appendChild(btn);
+
+    if (removable && !(state.health && state.health.workspaces_locked)) {
+      const rmBtn = el("button", "repo-remove-btn", "x");
+      rmBtn.type = "button";
+      rmBtn.title = `Remove ${label} from saved workspaces`;
+      rmBtn.setAttribute("aria-label", `Remove ${label}`);
+      rmBtn.addEventListener("click", () => removeWorkspacePath(rootPath, label));
+      row.appendChild(rmBtn);
+    }
+    container.appendChild(row);
   });
+  highlightSelectedRepo($("input-repo-path").value.trim());
+}
+
+async function addWorkspacePath(rawPath) {
+  const path = String(rawPath || "").trim();
+  if (!path) {
+    showWorkspaceMsg("Enter a local folder path or click Browse Folder.", "err");
+    return;
+  }
+  showWorkspaceMsg("Validating folder...", "");
+  try {
+    const res = await fetch("/api/workspaces", {
+      method: "POST",
+      headers: postHeaders(),
+      body: JSON.stringify({ path }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "Could not add workspace");
+    renderSidebarRepos(data.workspaces || []);
+    $("input-add-workspace-path").value = "";
+    showWorkspaceMsg(`Added ${data.added.label}. Shared with CLI & MCP.`, "ok");
+    setTargetMode("local");
+    $("input-repo-path").value = data.added.path;
+    highlightSelectedRepo(data.added.path);
+  } catch (err) {
+    showWorkspaceMsg(err.message, "err");
+  }
+}
+
+async function browseWorkspaceNative() {
+  const btn = $("btn-browse-workspace");
+  btn.disabled = true;
+  btn.textContent = "Waiting for OS folder picker...";
+  showWorkspaceMsg("Select a local repository folder in the system dialog.", "");
+  try {
+    const res = await fetch("/api/workspaces/browse", {
+      method: "POST",
+      headers: postHeaders(),
+      body: JSON.stringify({}),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "Folder picker unavailable");
+    if (data.cancelled || !data.path) {
+      showWorkspaceMsg("Folder selection cancelled.", "");
+      return;
+    }
+    $("input-add-workspace-path").value = data.path;
+    await addWorkspacePath(data.path);
+  } catch (err) {
+    showWorkspaceMsg(err.message, "err");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Browse Folder...";
+  }
+}
+
+async function removeWorkspacePath(path, label) {
+  try {
+    const res = await fetch("/api/workspaces/remove", {
+      method: "POST",
+      headers: postHeaders(),
+      body: JSON.stringify({ path }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "Remove failed");
+    renderSidebarRepos(data.workspaces || []);
+    $("workbench-status").textContent = `Removed ${label} from saved workspaces.`;
+  } catch (err) {
+    showWorkspaceMsg(err.message, "err");
+  }
+}
+
+function renderHumanReviewPanel(cert) {
+  const panel = $("human-review-panel");
+  const formWrap = $("human-review-form-wrap");
+  const receiptWrap = $("human-review-receipt-wrap");
+  const statusBox = $("hr-status-msg");
+  statusBox.hidden = true;
+  statusBox.textContent = "";
+
+  if (!cert || !cert.bundle) {
+    panel.hidden = true;
+    return;
+  }
+
+  const b = cert.bundle;
+  const approvalRec = state.approvalsByCertSha[cert.bundle_sha256] || null;
+  state.currentApprovalRecord = approvalRec;
+
+  if (approvalRec && approvalRec.approval) {
+    const a = approvalRec.approval;
+    const isApproved = a.decision === "approved";
+    panel.hidden = false;
+    panel.className = `human-review-panel ${isApproved ? "approved" : "rejected"}`;
+    formWrap.hidden = true;
+    receiptWrap.hidden = false;
+
+    const badge = $("hr-receipt-badge");
+    badge.textContent = isApproved ? "HUMAN APPROVED" : "HUMAN REJECTED";
+    badge.className = `verdict-stamp ${isApproved ? "pass" : "block"}`;
+    const when = (a.reviewed_at_utc || "").slice(0, 19).replace("T", " ");
+    $("hr-receipt-headline").textContent = `${isApproved ? "Approved" : "Rejected"} by ${a.reviewer} on ${when} UTC (${a.approval_id})`;
+    $("hr-receipt-note").textContent = `Note: "${a.rationale}" | Bound to Cert ${(a.certificate_sha256 || "").slice(0, 16)}...`;
+
+    // Reflect signed human sign-off directly in top Verdict Banner too
+    const vb = $("verdict-banner");
+    vb.className = `verdict-banner ${isApproved ? "pass" : "block"}`;
+    const bStamp = $("banner-stamp");
+    bStamp.textContent = isApproved ? "HUMAN APPROVED" : "HUMAN REJECTED";
+    bStamp.className = `verdict-stamp ${isApproved ? "pass" : "block"}`;
+    $("banner-headline").textContent = isApproved
+      ? `Human-Approved ${b.target_name} (${b.trust_score}/100): Signed by ${a.reviewer} with pinned Ed25519 DSSE attestation.`
+      : `Human-Rejected ${b.target_name} (${b.trust_score}/100): Rejected by ${a.reviewer}; changes required before merge.`;
+    return;
+  }
+
+  if (b.decision === "human_evidence_review" || b.decision === "HUMAN_EVIDENCE_REVIEW") {
+    panel.hidden = false;
+    panel.className = "human-review-panel";
+    formWrap.hidden = false;
+    receiptWrap.hidden = true;
+    $("hr-bound-sha").textContent = `Cert: ${(cert.bundle_sha256 || "").slice(0, 14)}...`;
+    const reviewerInput = $("input-reviewer");
+    if (!reviewerInput.value && state.health && state.health.default_reviewer) {
+      reviewerInput.value = state.health.default_reviewer;
+    }
+    return;
+  }
+
+  panel.hidden = true;
+}
+
+async function submitHumanDecision(decision) {
+  if (!state.currentCert) return;
+  const reviewer = $("input-reviewer").value.trim();
+  const rationale = $("input-review-note").value.trim();
+  const statusBox = $("hr-status-msg");
+  statusBox.hidden = true;
+
+  if (!reviewer) {
+    statusBox.hidden = false;
+    statusBox.textContent = "Enter your reviewer name or handle before signing.";
+    return;
+  }
+  if (rationale.length < 4) {
+    statusBox.hidden = false;
+    statusBox.textContent = "Enter a brief review note (at least 4 characters) explaining the sign-off basis.";
+    return;
+  }
+
+  const btnA = $("btn-human-approve");
+  const btnR = $("btn-human-reject");
+  btnA.disabled = true;
+  btnR.disabled = true;
+  try {
+    const res = await fetch("/api/approve", {
+      method: "POST",
+      headers: postHeaders(),
+      body: JSON.stringify({
+        certificate_sha256: state.currentCert.bundle_sha256,
+        reviewer,
+        decision,
+        rationale,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "Sign-off failed");
+    state.approvalsByCertSha[state.currentCert.bundle_sha256] = data.record;
+    $("input-review-note").value = "";
+    renderHumanReviewPanel(state.currentCert);
+    renderLedgerTable();
+    $("workbench-status").textContent = `Signed ${decision.toUpperCase()} in-toto DSSE attestation (${data.approval.approval_id}).`;
+  } catch (err) {
+    statusBox.hidden = false;
+    statusBox.textContent = `Sign-off rejected: ${err.message}`;
+  } finally {
+    btnA.disabled = false;
+    btnR.disabled = false;
+  }
 }
 
 function renderPoisonTable() {
@@ -266,15 +505,17 @@ function renderCertificate(cert, markdown, sarif, dsse, meta) {
   const firstReason = (b.decision_reasons && b.decision_reasons[0]) || "Verification complete.";
   $("banner-headline").textContent =
     tone === "block"
-      ? `Blocked ${b.target_name} (${b.trust_score}/100): ${findings.length} finding(s) require fixes before merge.`
+      ? `Blocked ${b.target_name} (${b.trust_score}/100): ${findings.length} finding(s) require fixes before merge (blocked runs cannot be human-approved).`
       : tone === "pass"
       ? `Approved ${b.target_name} (${b.trust_score}/100): All static, oracle, and autopoisoning gates passed.`
-      : `Ready for Human Review on ${b.target_name} (${b.trust_score}/100): Zero blockers; ${formatTierShort(b.risk_tier)} requires sign-off.`;
+      : `Ready for Human Review on ${b.target_name} (${b.trust_score}/100): Zero blockers; ${formatTierShort(b.risk_tier)} requires human sign-off below.`;
   $("banner-explain").textContent = firstReason;
-  $("banner-target").textContent = `Target: ${b.target_name} | Source: ${state.currentSource.toUpperCase()}`;
+  const commitTag = b.git_commit_sha ? ` | Commit: ${b.git_commit_sha.slice(0, 8)}` : "";
+  $("banner-target").textContent = `Target: ${b.target_name}${commitTag} | Source: ${state.currentSource.toUpperCase()}`;
   $("banner-timestamp").textContent = state.currentTimestamp ? state.currentTimestamp.slice(0, 19).replace("T", " ") + " UTC" : "";
   $("context-run-chip").textContent = `${b.target_name}: ${b.trust_score}/100`;
   $("nav-badge-findings").textContent = String(findings.length);
+  renderHumanReviewPanel(cert);
 
   // Dial 1: Merge Gate & Trust Score
   const trustCard = $("card-verdict");
@@ -464,10 +705,22 @@ async function fetchHealth() {
       ephCb.checked = false;
       ephCb.disabled = true;
     }
-    renderSidebarRepos(data.workspace_roots || []);
-    if (data.workspace_roots && data.workspace_roots.length > 0 && !$("input-repo-path").value) {
-      $("input-repo-path").value = data.workspace_roots[0];
-      highlightSelectedRepo(data.workspace_roots[0]);
+    const addBtn = $("btn-toggle-add-workspace");
+    if (addBtn) {
+      addBtn.hidden = Boolean(data.workspaces_locked);
+    }
+    const reviewerInput = $("input-reviewer");
+    if (reviewerInput && !reviewerInput.value && data.default_reviewer) {
+      reviewerInput.value = data.default_reviewer;
+    }
+    const wsList = Array.isArray(data.workspaces) && data.workspaces.length > 0
+      ? data.workspaces
+      : (data.workspace_roots || []);
+    renderSidebarRepos(wsList);
+    if (wsList.length > 0 && !$("input-repo-path").value) {
+      const firstPath = typeof wsList[0] === "string" ? wsList[0] : wsList[0].path;
+      $("input-repo-path").value = firstPath;
+      highlightSelectedRepo(firstPath);
     }
   } catch (err) {
     $("workbench-status").textContent = `Health check failed: ${err.message}`;
@@ -611,7 +864,15 @@ function renderLedgerTable() {
   tbody.replaceChildren();
   const q = state.ledgerSearch.trim().toLowerCase();
   const filtered = state.ledgerRuns.filter((entry) => {
-    if (state.ledgerSourceFilter !== "all" && entry.source !== state.ledgerSourceFilter) return false;
+    if (state.ledgerSourceFilter !== "all") {
+      if (state.ledgerSourceFilter === "gui") {
+        if (entry.source !== "gui" && entry.source !== "gui_github") return false;
+      } else if (state.ledgerSourceFilter === "cli") {
+        if (entry.source !== "cli" && entry.source !== "cli_github") return false;
+      } else if (entry.source !== state.ledgerSourceFilter) {
+        return false;
+      }
+    }
     if (q) {
       const name = (entry.certificate && entry.certificate.bundle && entry.certificate.bundle.target_name) || "";
       if (!name.toLowerCase().includes(q)) return false;
@@ -636,13 +897,22 @@ function renderLedgerTable() {
     tr.appendChild(el("td", "mono", b.target_name));
     tr.appendChild(el("td", null, formatTierShort(b.risk_tier)));
     const tdDec = el("td");
-    tdDec.appendChild(el("span", `verdict-stamp ${toneForDecision(b.decision)}`, formatDecisionLabel(b.decision)));
+    const appRec = state.approvalsByCertSha[entry.certificate.bundle_sha256];
+    if (appRec && appRec.approval) {
+      const approved = appRec.approval.decision === "approved";
+      tdDec.appendChild(
+        el("span", `verdict-stamp ${approved ? "pass" : "block"}`, approved ? "HUMAN APPROVED" : "HUMAN REJECTED")
+      );
+    } else {
+      tdDec.appendChild(el("span", `verdict-stamp ${toneForDecision(b.decision)}`, formatDecisionLabel(b.decision)));
+    }
     tr.appendChild(tdDec);
     tr.appendChild(el("td", "mono", `${b.trust_score}/100`));
     const kr = b.autopoison ? `${(b.autopoison.kill_rate_bps / 100).toFixed(1)}%` : "N/A";
     tr.appendChild(el("td", "mono", kr));
     const tdAct = el("td");
-    const btn = el("button", "btn-ghost", "Inspect");
+    const needsHuman = !appRec && (b.decision === "human_evidence_review" || b.decision === "HUMAN_EVIDENCE_REVIEW");
+    const btn = el("button", needsHuman ? "btn-secondary btn-xs" : "btn-ghost", needsHuman ? "Review" : "Inspect");
     btn.addEventListener("click", () => {
       renderCertificate(entry.certificate, "", null, null, {
         source: entry.source,
@@ -662,8 +932,12 @@ async function loadLedger(hydrateLatestIfEmpty) {
     const res = await fetch("/api/runs");
     const data = await res.json();
     state.ledgerRuns = data.runs || [];
+    state.approvalsByCertSha = data.approvals || {};
     $("nav-badge-runs").textContent = String(state.ledgerRuns.length);
     renderLedgerTable();
+    if (state.currentCert) {
+      renderHumanReviewPanel(state.currentCert);
+    }
 
     if (hydrateLatestIfEmpty && !state.currentCert && state.ledgerRuns.length > 0) {
       const latestReal = state.ledgerRuns.find((r) => r.source !== "incident_lab") || state.ledgerRuns[0];
@@ -689,40 +963,64 @@ async function runAssaySubmit(ev) {
   const status = $("workbench-status");
   const progress = $("assay-progress");
   const progressText = $("assay-progress-text");
+  const isGh = state.targetMode === "github";
   const repoPath = $("input-repo-path").value.trim();
+  const githubUrl = $("input-github-url").value.trim();
   const skipExec = $("input-skip-poison").checked;
+
+  if (isGh && !githubUrl) {
+    status.textContent = "Enter a public GitHub URL (e.g. https://github.com/owner/repo).";
+    return;
+  }
+  if (!isGh && !repoPath) {
+    status.textContent = "Select a workspace from the sidebar or enter an allowed local path.";
+    return;
+  }
 
   btn.disabled = true;
   progress.hidden = false;
   const t0 = performance.now();
-  progressText.textContent = skipExec ? "Running static + oracle audit (0.0s)..." : "Running sandboxed tests + AST autopoisoning (0.0s)...";
-  status.textContent = `Verifying ${repoBaseName(repoPath)}...`;
+  const targetLabel = isGh ? githubUrl : repoBaseName(repoPath);
+  const labelPrefix = isGh
+    ? (skipExec ? "Shallow-cloning GitHub repo & running static + oracle audit" : "Shallow-cloning GitHub repo & running sandboxed autopoisoning")
+    : (skipExec ? "Running static + oracle audit" : "Running isolated tests + AST autopoisoning");
+  progressText.textContent = `${labelPrefix} (0.0s)...`;
+  status.textContent = `Verifying ${targetLabel}...`;
 
   if (state.progressTimer) clearInterval(state.progressTimer);
   state.progressTimer = setInterval(() => {
     const sec = ((performance.now() - t0) / 1000).toFixed(1);
-    progressText.textContent = skipExec
-      ? `Running static + oracle audit (${sec}s)...`
-      : `Running isolated tests + AST autopoisoning (${sec}s)...`;
+    progressText.textContent = `${labelPrefix} (${sec}s)...`;
   }, 150);
 
   try {
-    const payload = {
-      repo_path: repoPath,
-      max_poisons: Number($("input-max-poisons").value) || 16,
-      skip_autopoison: skipExec,
-      spec_text: $("input-spec").value,
-      pr_metadata: $("input-pr-meta").value,
-      diff_text: $("input-diff").value,
-    };
-    const res = await fetch("/api/verify", {
+    const endpoint = isGh ? "/api/verify/github" : "/api/verify";
+    const payload = isGh
+      ? {
+          github_url: githubUrl,
+          max_poisons: Number($("input-max-poisons").value) || 16,
+          skip_autopoison: skipExec,
+          spec_text: $("input-spec").value,
+          pr_metadata: $("input-pr-meta").value,
+        }
+      : {
+          repo_path: repoPath,
+          max_poisons: Number($("input-max-poisons").value) || 16,
+          skip_autopoison: skipExec,
+          spec_text: $("input-spec").value,
+          pr_metadata: $("input-pr-meta").value,
+          diff_text: $("input-diff").value,
+        };
+    const res = await fetch(endpoint, {
       method: "POST",
       headers: postHeaders(),
       body: JSON.stringify(payload),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || "Verification failed");
-    renderCertificate(data.certificate, data.markdown, data.sarif, data.dsse, { source: "gui" });
+    renderCertificate(data.certificate, data.markdown, data.sarif, data.dsse, {
+      source: isGh ? "gui_github" : "gui",
+    });
     const elapsedSec = ((performance.now() - t0) / 1000).toFixed(2);
     status.textContent = `Completed in ${elapsedSec}s (${formatDecisionLabel(data.certificate.bundle.decision)}, Trust ${data.certificate.bundle.trust_score}/100).`;
     loadLedger(false);
@@ -838,8 +1136,43 @@ document.addEventListener("DOMContentLoaded", () => {
     btn.addEventListener("click", () => switchView(btn.dataset.view));
   });
   $("btn-jump-incidents").addEventListener("click", () => switchView("incidents"));
+  $("target-local").addEventListener("click", () => setTargetMode("local"));
+  $("target-github").addEventListener("click", () => setTargetMode("github"));
   $("mode-full").addEventListener("click", () => setAssayMode(false));
   $("mode-fast").addEventListener("click", () => setAssayMode(true));
+  $("btn-toggle-add-workspace").addEventListener("click", () => {
+    const drawer = $("workspace-add-drawer");
+    drawer.hidden = !drawer.hidden;
+    showWorkspaceMsg("", "");
+    if (!drawer.hidden) $("input-add-workspace-path").focus();
+  });
+  $("btn-browse-workspace").addEventListener("click", browseWorkspaceNative);
+  $("btn-confirm-add-workspace").addEventListener("click", () => addWorkspacePath($("input-add-workspace-path").value));
+  $("input-add-workspace-path").addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      addWorkspacePath($("input-add-workspace-path").value);
+    }
+  });
+  $("btn-human-approve").addEventListener("click", () => submitHumanDecision("approved"));
+  $("btn-human-reject").addEventListener("click", () => submitHumanDecision("rejected"));
+  $("btn-copy-approval-dsse").addEventListener("click", async () => {
+    if (state.currentApprovalRecord && state.currentApprovalRecord.dsse && navigator.clipboard) {
+      try {
+        await navigator.clipboard.writeText(JSON.stringify(state.currentApprovalRecord.dsse, null, 2));
+        flashButton($("btn-copy-approval-dsse"), "Copied!");
+      } catch (err) {
+        $("workbench-status").textContent = `Clipboard copy failed: ${err.message}`;
+      }
+    }
+  });
+  $("btn-verify-approval-dsse").addEventListener("click", () => {
+    if (state.currentApprovalRecord && state.currentApprovalRecord.dsse) {
+      $("seal-json-input").value = JSON.stringify(state.currentApprovalRecord.dsse, null, 2);
+      switchView("seal");
+      verifySeal();
+    }
+  });
   $("input-repo-path").addEventListener("input", (e) => highlightSelectedRepo(e.target.value.trim()));
   $("verify-form").addEventListener("submit", runAssaySubmit);
   $("btn-run-all-incidents").addEventListener("click", runAllIncidents);

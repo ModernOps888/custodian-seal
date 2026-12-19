@@ -162,12 +162,17 @@ cargo build --release --bin custodian
 ./target/release/custodian incidents
 ```
 
-### 2. Verify Any Local Repository
+### 2. Manage Workspaces, Verify Local or GitHub Repos, and Sign Human Approvals
 ```bash
 # Generate a pinned Ed25519 signing keypair (mode 0600 on Unix, never overwrites existing files)
 ./target/release/custodian keygen --out-private custodian.key
 
-# Run full verification with autopoisoning, signed certificate, in-toto DSSE, and SARIF output
+# Register local workspaces (shared by CLI, Cockpit GUI, and MCP unless --lock-workspaces)
+./target/release/custodian workspace add /path/to/your/repo
+./target/release/custodian workspace deny /path/to/private/vault
+./target/release/custodian workspace list
+
+# Run full verification on a local repo OR a public GitHub URL (repo, /tree/branch, or /pull/N)
 ./target/release/custodian verify . \
   --signing-key-file custodian.key \
   --cert-out custodian-seal-cert.json \
@@ -175,8 +180,20 @@ cargo build --release --bin custodian
   --sarif-out custodian-seal.sarif \
   --format text
 
-# Verify either native cert or in-toto DSSE envelope offline against your pinned public key
-./target/release/custodian cert-verify custodian-seal-in-toto.dsse.json \
+./target/release/custodian verify https://github.com/ModernOps888/custodian-seal \
+  --signing-key-file custodian.key
+
+# Record a signed in-toto DSSE Human Review approval bound to a HUMAN_EVIDENCE_REVIEW certificate
+# (Blocked runs cannot be human-approved; AI agents cannot invoke approval over MCP)
+./target/release/custodian approve \
+  --cert-file custodian-seal-cert.json \
+  --reviewer "alice@team" \
+  --note "Reviewed Tier 3 authz changes and 100% edge-case obligations; approved." \
+  --signing-key-file custodian.key \
+  --dsse-out human-approval.dsse.json
+
+# Verify native cert, machine DSSE, or human-approval DSSE offline against your pinned public key
+./target/release/custodian cert-verify human-approval.dsse.json \
   --trusted-pubkey <64-HEX-PUBLIC-KEY>
 
 # Inspect longitudinal dogfood catch metrics and AST stillborn rate
@@ -188,7 +205,7 @@ cargo build --release --bin custodian
 ./target/release/custodian serve --port 7777 --workspace-root /path/to/your/repo
 # Open http://127.0.0.1:7777
 ```
-Pass `--signing-key-file custodian.key` to run the Cockpit with a pinned production key instead of an ephemeral dev session key. The Cockpit enforces loopback-only binding by default, strict `Host` header validation (DNS-rebinding protection), per-session `X-Custodian-Token` + `Sec-Fetch-Site` + `Origin` CSRF checks, and a 2-job concurrency semaphore.
+Pass `--signing-key-file custodian.key` to run the Cockpit with a pinned production key instead of an ephemeral dev session key. From the Cockpit sidebar you can add or browse local workspaces (`+ Add` -> native OS folder picker, persisted to `~/.custodian-seal/workspaces.json` while enforcing `denied_roots` and blocking OS/credential folders), switch between `Local Workspace` and `GitHub Repo` targets (zero-hook/zero-fsmonitor/zero-submodule temporary shallow clones), and sign off on `HUMAN_EVIDENCE_REVIEW` runs directly as `in-toto` DSSE human-approval attestations. Pass `--lock-workspaces` to freeze the Cockpit and MCP strictly to CLI `--workspace-root` flags. The Cockpit enforces loopback-only binding by default, strict `Host` header validation (DNS-rebinding protection), per-session `X-Custodian-Token` + `Sec-Fetch-Site` + `Origin` CSRF checks, and a 2-job concurrency semaphore.
 
 ### 4. Register as an MCP Server (Antigravity, Claude Code, Cursor, Codex)
 Custodian Seal exposes 7 hardened JSON-RPC 2.0 stdio tools (`verigate_verify`, `verigate_autopoison`, `verigate_sanitize_pr`, `verigate_audit_oracle`, `verigate_verify_cert`, `verigate_escalate`, `verigate_metrics`). Arbitrary host shell commands are intentionally disabled over MCP, and all paths are confined via canonicalization to `--workspace-root`:

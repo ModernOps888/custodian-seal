@@ -39,6 +39,8 @@ pub struct VerifyOptions {
     pub require_strong_sandbox: bool,
     pub timeout_ms: u64,
     pub cert_ttl_hours: i64,
+    pub target_name_override: Option<String>,
+    pub git_commit_sha_override: Option<String>,
     pub upstream_attestations: Vec<UpstreamAttestationRef>,
 }
 
@@ -78,6 +80,8 @@ impl Default for VerifyOptions {
             require_strong_sandbox: false,
             timeout_ms: 25_000,
             cert_ttl_hours: 24,
+            target_name_override: None,
+            git_commit_sha_override: None,
             upstream_attestations: Vec::new(),
         }
     }
@@ -88,12 +92,18 @@ pub fn run_verification_pipeline(
     opts: &VerifyOptions,
 ) -> Result<(SignedVerificationCertificate, Option<AutopoisonReport>)> {
     let (repo_files, walk_summary) = walk_repository(repo_root, &RepoWalkConfig::default())?;
-    let target_name = repo_root
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("repository")
-        .to_string();
+    let target_name = opts
+        .target_name_override
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            repo_root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("repository")
+                .to_string()
+        });
 
     let text_files: Vec<(String, String)> = repo_files
         .iter()
@@ -439,7 +449,7 @@ pub fn run_verification_pipeline(
         expires_at_utc: expires.to_rfc3339(),
         target_name,
         target_sha256: walk_summary.target_sha256,
-        git_commit_sha: None,
+        git_commit_sha: opts.git_commit_sha_override.clone(),
         risk_tier: risk.tier,
         risk_reasons: risk.reasons,
         decision,

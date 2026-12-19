@@ -8,8 +8,9 @@
 //! - Safe UTF-8 `prefix_chars` slicing, sanitized `f.file`, escaped Markdown cells, SARIF 2.1.0 `rules`
 
 use crate::types::{
-    escape_markdown_cell, prefix_chars, sanitize_terminal, ObligationStatus, VerificationBundle,
-    PRODUCT_NAME, SCHEMA_VERSION, TOOL_VERSION,
+    escape_markdown_cell, prefix_chars, sanitize_terminal, GateDecision, HumanApprovalAttestation,
+    HumanReviewDecision, ObligationStatus, VerificationBundle, PRODUCT_NAME, SCHEMA_VERSION,
+    TOOL_VERSION,
 };
 use anyhow::{anyhow, Result};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
@@ -24,9 +25,22 @@ use std::fmt::Write as _;
 use zeroize::Zeroizing;
 
 const SIGN_DOMAIN: &[u8] = b"CUSTODIAN-SEAL-CERT-V2\n";
+const APPROVAL_SIGN_DOMAIN: &[u8] = b"CUSTODIAN-SEAL-APPROVAL-V1\n";
 pub const IN_TOTO_STATEMENT_TYPE: &str = "https://in-toto.io/Statement/v1";
 pub const DSSE_IN_TOTO_PAYLOAD_TYPE: &str = "application/vnd.in-toto+json";
 pub const CUSTODIAN_IN_TOTO_PREDICATE_TYPE: &str = "https://custodian-seal.dev/verification/v1";
+pub const CUSTODIAN_HUMAN_APPROVAL_PREDICATE_TYPE: &str =
+    "https://custodian-seal.dev/human-approval/v1";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InTotoApprovalStatement {
+    #[serde(rename = "_type")]
+    pub statement_type: String,
+    pub subject: Vec<InTotoSubject>,
+    #[serde(rename = "predicateType")]
+    pub predicate_type: String,
+    pub predicate: HumanApprovalAttestation,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InTotoSubject {
@@ -131,6 +145,139 @@ pub fn sign_dsse_in_toto(
     })
 }
 
+/// Computes a deterministic domain-separated SHA-256 digest for a `HumanApprovalAttestation`.
+pub fn compute_approval_sha256(approval: &HumanApprovalAttestation) -> Result<String> {
+    let canonical = serde_json::to_vec(approval)?;
+    let mut hasher = Sha256::new();
+    hasher.update(APPROVAL_SIGN_DOMAIN);
+    hasher.update((canonical.len() as u64).to_le_bytes());
+    hasher.update(&canonical);
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Constructs a human review attestation bound to an existing verification certificate.
+///
+/// Security invariant: `GateDecision::Block` runs can NEVER be stamped `Approved` (human review
+/// cannot rubber-stamp critical security or surviving sleeper-bug blockers; the code must be fixed
+/// and re-verified).
+pub fn build_human_approval(
+    cert: &SignedVerificationCertificate,
+    reviewer: &str,
+    decision: HumanReviewDecision,
+    rationale: &str,
+) -> Result<HumanApprovalAttestation> {
+    if cert.bundle.decision == GateDecision::Block && decision == HumanReviewDecision::Approved {
+        return Err(anyhow!(
+            "BLOCK_CANNOT_BE_APPROVED: Blocked verification runs cannot be human-approved; fix critical findings or surviving poisons and re-verify"
+        ));
+    }
+
+    let clean_reviewer = sanitize_terminal(reviewer).trim().to_string();
+    if clean_reviewer.is_empty() {
+        return Err(anyhow!("reviewer name is required for human sign-off"));
+    }
+    if clean_reviewer.chars().count() > 128 {
+        return Err(anyhow!("reviewer name exceeds 128 character limit"));
+    }
+
+    let clean_rationale = sanitize_terminal(rationale).trim().to_string();
+    if clean_rationale.chars().count() < 4 {
+        return Err(anyhow!(
+            "review rationale must be at least 4 characters explaining the sign-off basis"
+        ));
+    }
+    if clean_rationale.chars().count() > 2000 {
+        return Err(anyhow!("review rationale exceeds 2000 character limit"));
+    }
+
+    let now = chrono::Utc::now();
+    let short_id = uuid::Uuid::new_v4().simple().to_string();
+    Ok(HumanApprovalAttestation {
+        schema_version: SCHEMA_VERSION.to_string(),
+        approval_id: format!("CSA-{}", &short_id[..12].to_ascii_uppercase()),
+        certificate_bundle_id: cert.bundle.bundle_id.clone(),
+        certificate_sha256: cert.bundle_sha256.clone(),
+        target_name: cert.bundle.target_name.clone(),
+        target_sha256: cert.bundle.target_sha256.clone(),
+        git_commit_sha: cert.bundle.git_commit_sha.clone(),
+        risk_tier: cert.bundle.risk_tier,
+        original_decision: cert.bundle.decision,
+        reviewer: clean_reviewer,
+        decision,
+        rationale: clean_rationale,
+        reviewed_at_utc: now.to_rfc3339(),
+        expires_at_utc: (now + chrono::Duration::hours(24)).to_rfc3339(),
+    })
+}
+
+/// Wraps a `HumanApprovalAttestation` in a standard `in-toto` Statement v1 binding BOTH the
+/// repository `target_sha256` AND the verified `certificate_sha256`, signed with DSSEv1 PAE Ed25519.
+pub fn sign_human_approval_dsse(
+    approval: &HumanApprovalAttestation,
+    signing_key_hex: Option<&str>,
+) -> Result<DsseEnvelope> {
+    let mut repo_digest = BTreeMap::new();
+    repo_digest.insert("sha256".to_string(), approval.target_sha256.clone());
+    if let Some(ref commit) = approval.git_commit_sha {
+        repo_digest.insert("gitCommit".to_string(), commit.clone());
+    }
+    let mut cert_digest = BTreeMap::new();
+    cert_digest.insert("sha256".to_string(), approval.certificate_sha256.clone());
+
+    let statement = InTotoApprovalStatement {
+        statement_type: IN_TOTO_STATEMENT_TYPE.to_string(),
+        subject: vec![
+            InTotoSubject {
+                name: approval.target_name.clone(),
+                digest: repo_digest,
+            },
+            InTotoSubject {
+                name: format!("custodian-certificate:{}", approval.certificate_bundle_id),
+                digest: cert_digest,
+            },
+        ],
+        predicate_type: CUSTODIAN_HUMAN_APPROVAL_PREDICATE_TYPE.to_string(),
+        predicate: approval.clone(),
+    };
+    let payload_bytes = serde_json::to_vec(&statement)?;
+
+    let signing_key = match signing_key_hex {
+        Some(hex_str) => {
+            let decoded = Zeroizing::new(
+                hex::decode(hex_str.trim())
+                    .map_err(|e| anyhow!("invalid Ed25519 signing key hex: {e}"))?,
+            );
+            if decoded.len() != 32 {
+                return Err(anyhow!(
+                    "Ed25519 signing key must be 32 bytes (64 hex chars), got {}",
+                    decoded.len()
+                ));
+            }
+            let mut key_bytes = Zeroizing::new([0u8; 32]);
+            key_bytes.copy_from_slice(&decoded);
+            SigningKey::from_bytes(&key_bytes)
+        }
+        None => {
+            let mut key_bytes = Zeroizing::new([0u8; 32]);
+            OsRng.fill_bytes(&mut *key_bytes);
+            SigningKey::from_bytes(&key_bytes)
+        }
+    };
+
+    let pub_hex = hex::encode(signing_key.verifying_key().to_bytes());
+    let pae = dsse_pae(DSSE_IN_TOTO_PAYLOAD_TYPE, &payload_bytes);
+    let sig: Signature = signing_key.sign(&pae);
+
+    Ok(DsseEnvelope {
+        payload_type: DSSE_IN_TOTO_PAYLOAD_TYPE.to_string(),
+        payload: BASE64_STD.encode(&payload_bytes),
+        signatures: vec![DsseSignature {
+            keyid: format!("ed25519:{pub_hex}"),
+            sig: BASE64_STD.encode(sig.to_bytes()),
+        }],
+    })
+}
+
 /// Strictly verifies a DSSE + in-toto Statement v1 envelope offline (fails closed without pinned keys).
 pub fn verify_dsse_in_toto(
     envelope: &DsseEnvelope,
@@ -184,8 +331,8 @@ pub fn verify_dsse_in_toto(
         }
     };
 
-    let statement: InTotoStatement = match serde_json::from_slice(&payload_bytes) {
-        Ok(s) => s,
+    let raw_stmt: serde_json::Value = match serde_json::from_slice(&payload_bytes) {
+        Ok(v) => v,
         Err(e) => {
             return fail(
                 format!("Malformed in-toto Statement v1 JSON: {e}"),
@@ -199,82 +346,71 @@ pub fn verify_dsse_in_toto(
         }
     };
 
-    let expected_sha256 = compute_bundle_sha256(&statement.predicate).unwrap_or_default();
-    let recorded_sha256 = expected_sha256.clone();
+    let predicate_type = raw_stmt
+        .get("predicateType")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
 
-    if statement.statement_type != IN_TOTO_STATEMENT_TYPE {
-        return fail(
-            format!(
-                "UNSUPPORTED_IN_TOTO_TYPE: expected {}, got {}",
-                IN_TOTO_STATEMENT_TYPE,
-                sanitize_terminal(&statement.statement_type)
-            ),
-            false,
-            false,
-            false,
-            true,
-            expected_sha256,
-            recorded_sha256,
-        );
-    }
-    if statement.predicate_type != CUSTODIAN_IN_TOTO_PREDICATE_TYPE {
-        return fail(
-            format!(
-                "UNSUPPORTED_PREDICATE_TYPE: expected {}, got {}",
-                CUSTODIAN_IN_TOTO_PREDICATE_TYPE,
-                sanitize_terminal(&statement.predicate_type)
-            ),
-            false,
-            false,
-            false,
-            true,
-            expected_sha256,
-            recorded_sha256,
-        );
-    }
-    if statement.predicate.schema_version != SCHEMA_VERSION {
-        return fail(
-            format!(
-                "UNSUPPORTED_SCHEMA: expected {}, got {}",
-                SCHEMA_VERSION,
-                sanitize_terminal(&statement.predicate.schema_version)
-            ),
-            false,
-            false,
-            false,
-            true,
-            expected_sha256,
-            recorded_sha256,
-        );
-    }
+    let (expected_sha256, recorded_sha256, not_expired, verified_label) = if predicate_type
+        == CUSTODIAN_IN_TOTO_PREDICATE_TYPE
+    {
+        let statement: InTotoStatement = match serde_json::from_value(raw_stmt) {
+            Ok(s) => s,
+            Err(e) => {
+                return fail(
+                    format!("Malformed verification in-toto Statement v1 JSON: {e}"),
+                    false,
+                    false,
+                    false,
+                    false,
+                    String::new(),
+                    String::new(),
+                );
+            }
+        };
+        let expected_sha256 = compute_bundle_sha256(&statement.predicate).unwrap_or_default();
+        let recorded_sha256 = expected_sha256.clone();
 
-    let subject_matches_bundle = statement.subject.iter().any(|s| {
-        s.digest
-            .get("sha256")
-            .map(|d| d.eq_ignore_ascii_case(&statement.predicate.target_sha256))
-            .unwrap_or(false)
-    });
-    if !subject_matches_bundle {
-        return fail(
-            "SUBJECT_DIGEST_MISMATCH: in-toto subject sha256 does not match predicate target_sha256"
-                .to_string(),
-            false,
-            false,
-            false,
-            true,
-            expected_sha256,
-            recorded_sha256,
-        );
-    }
-
-    if let Some(ref exp_target) = policy.expected_target_sha256 {
-        if !statement
-            .predicate
-            .target_sha256
-            .eq_ignore_ascii_case(exp_target.trim())
-        {
+        if statement.statement_type != IN_TOTO_STATEMENT_TYPE {
             return fail(
-                "TARGET_MISMATCH: DSSE in-toto statement was issued for a different repository digest"
+                format!(
+                    "UNSUPPORTED_IN_TOTO_TYPE: expected {}, got {}",
+                    IN_TOTO_STATEMENT_TYPE,
+                    sanitize_terminal(&statement.statement_type)
+                ),
+                false,
+                false,
+                false,
+                true,
+                expected_sha256,
+                recorded_sha256,
+            );
+        }
+        if statement.predicate.schema_version != SCHEMA_VERSION {
+            return fail(
+                format!(
+                    "UNSUPPORTED_SCHEMA: expected {}, got {}",
+                    SCHEMA_VERSION,
+                    sanitize_terminal(&statement.predicate.schema_version)
+                ),
+                false,
+                false,
+                false,
+                true,
+                expected_sha256,
+                recorded_sha256,
+            );
+        }
+
+        let subject_matches_bundle = statement.subject.iter().any(|s| {
+            s.digest
+                .get("sha256")
+                .map(|d| d.eq_ignore_ascii_case(&statement.predicate.target_sha256))
+                .unwrap_or(false)
+        });
+        if !subject_matches_bundle {
+            return fail(
+                "SUBJECT_DIGEST_MISMATCH: in-toto subject sha256 does not match predicate target_sha256"
                     .to_string(),
                 false,
                 false,
@@ -284,27 +420,202 @@ pub fn verify_dsse_in_toto(
                 recorded_sha256,
             );
         }
-    }
 
-    let not_expired = if policy.enforce_expiry {
-        let now = chrono::Utc::now();
-        let issued_ok = chrono::DateTime::parse_from_rfc3339(&statement.predicate.timestamp_utc)
-            .map(|t| t.with_timezone(&chrono::Utc))
-            .ok();
-        let exp_ok = chrono::DateTime::parse_from_rfc3339(&statement.predicate.expires_at_utc)
-            .map(|t| t.with_timezone(&chrono::Utc))
-            .ok();
-        match (issued_ok, exp_ok) {
-            (Some(issued), Some(exp)) => {
-                issued <= now + chrono::Duration::minutes(5)
-                    && issued < exp
-                    && (exp - issued) <= chrono::Duration::days(30)
-                    && exp >= now
+        if let Some(ref exp_target) = policy.expected_target_sha256 {
+            if !statement
+                .predicate
+                .target_sha256
+                .eq_ignore_ascii_case(exp_target.trim())
+            {
+                return fail(
+                    "TARGET_MISMATCH: DSSE in-toto statement was issued for a different repository digest"
+                        .to_string(),
+                    false,
+                    false,
+                    false,
+                    true,
+                    expected_sha256,
+                    recorded_sha256,
+                );
             }
-            _ => false,
         }
+
+        let not_expired = if policy.enforce_expiry {
+            let now = chrono::Utc::now();
+            let issued_ok = chrono::DateTime::parse_from_rfc3339(&statement.predicate.timestamp_utc)
+                .map(|t| t.with_timezone(&chrono::Utc))
+                .ok();
+            let exp_ok = chrono::DateTime::parse_from_rfc3339(&statement.predicate.expires_at_utc)
+                .map(|t| t.with_timezone(&chrono::Utc))
+                .ok();
+            match (issued_ok, exp_ok) {
+                (Some(issued), Some(exp)) => {
+                    issued <= now + chrono::Duration::minutes(5)
+                        && issued < exp
+                        && (exp - issued) <= chrono::Duration::days(30)
+                        && exp >= now
+                }
+                _ => false,
+            }
+        } else {
+            true
+        };
+
+        (
+            expected_sha256,
+            recorded_sha256,
+            not_expired,
+            "VERIFIED: Standard in-toto Statement v1 DSSEv1 PAE Ed25519 signature, subject digest, and freshness are cryptographically intact.".to_string(),
+        )
+    } else if predicate_type == CUSTODIAN_HUMAN_APPROVAL_PREDICATE_TYPE {
+        let statement: InTotoApprovalStatement = match serde_json::from_value(raw_stmt) {
+            Ok(s) => s,
+            Err(e) => {
+                return fail(
+                    format!("Malformed human-approval in-toto Statement v1 JSON: {e}"),
+                    false,
+                    false,
+                    false,
+                    false,
+                    String::new(),
+                    String::new(),
+                );
+            }
+        };
+        let expected_sha256 = compute_approval_sha256(&statement.predicate).unwrap_or_default();
+        let recorded_sha256 = expected_sha256.clone();
+
+        if statement.statement_type != IN_TOTO_STATEMENT_TYPE {
+            return fail(
+                format!(
+                    "UNSUPPORTED_IN_TOTO_TYPE: expected {}, got {}",
+                    IN_TOTO_STATEMENT_TYPE,
+                    sanitize_terminal(&statement.statement_type)
+                ),
+                false,
+                false,
+                false,
+                true,
+                expected_sha256,
+                recorded_sha256,
+            );
+        }
+        if statement.predicate.schema_version != SCHEMA_VERSION {
+            return fail(
+                format!(
+                    "UNSUPPORTED_SCHEMA: expected {}, got {}",
+                    SCHEMA_VERSION,
+                    sanitize_terminal(&statement.predicate.schema_version)
+                ),
+                false,
+                false,
+                false,
+                true,
+                expected_sha256,
+                recorded_sha256,
+            );
+        }
+        if statement.predicate.original_decision == GateDecision::Block
+            && statement.predicate.decision == HumanReviewDecision::Approved
+        {
+            return fail(
+                "INVALID_APPROVAL_POLICY: Blocked certificates cannot carry an APPROVED human attestation".to_string(),
+                false,
+                false,
+                false,
+                true,
+                expected_sha256,
+                recorded_sha256,
+            );
+        }
+
+        let target_bound = statement.subject.iter().any(|s| {
+            s.digest
+                .get("sha256")
+                .map(|d| d.eq_ignore_ascii_case(&statement.predicate.target_sha256))
+                .unwrap_or(false)
+        });
+        let cert_bound = statement.subject.iter().any(|s| {
+            s.digest
+                .get("sha256")
+                .map(|d| d.eq_ignore_ascii_case(&statement.predicate.certificate_sha256))
+                .unwrap_or(false)
+        });
+        if !target_bound || !cert_bound {
+            return fail(
+                "SUBJECT_DIGEST_MISMATCH: human-approval in-toto subject must bind both target_sha256 and certificate_sha256".to_string(),
+                false,
+                false,
+                false,
+                true,
+                expected_sha256,
+                recorded_sha256,
+            );
+        }
+
+        if let Some(ref exp_target) = policy.expected_target_sha256 {
+            if !statement
+                .predicate
+                .target_sha256
+                .eq_ignore_ascii_case(exp_target.trim())
+            {
+                return fail(
+                    "TARGET_MISMATCH: Human approval attestation was signed for a different repository digest".to_string(),
+                    false,
+                    false,
+                    false,
+                    true,
+                    expected_sha256,
+                    recorded_sha256,
+                );
+            }
+        }
+
+        let not_expired = if policy.enforce_expiry {
+            let now = chrono::Utc::now();
+            let issued_ok =
+                chrono::DateTime::parse_from_rfc3339(&statement.predicate.reviewed_at_utc)
+                    .map(|t| t.with_timezone(&chrono::Utc))
+                    .ok();
+            let exp_ok = chrono::DateTime::parse_from_rfc3339(&statement.predicate.expires_at_utc)
+                .map(|t| t.with_timezone(&chrono::Utc))
+                .ok();
+            match (issued_ok, exp_ok) {
+                (Some(issued), Some(exp)) => {
+                    issued <= now + chrono::Duration::minutes(5)
+                        && issued < exp
+                        && (exp - issued) <= chrono::Duration::days(30)
+                        && exp >= now
+                }
+                _ => false,
+            }
+        } else {
+            true
+        };
+
+        let label = format!(
+            "VERIFIED HUMAN REVIEW ({}): Signed by {} for {} (cert {}) with intact DSSEv1 PAE Ed25519 signature and freshness.",
+            statement.predicate.decision.as_str(),
+            sanitize_terminal(&statement.predicate.reviewer),
+            sanitize_terminal(&statement.predicate.target_name),
+            prefix_chars(&statement.predicate.certificate_sha256, 16)
+        );
+        (expected_sha256, recorded_sha256, not_expired, label)
     } else {
-        true
+        return fail(
+            format!(
+                "UNSUPPORTED_PREDICATE_TYPE: expected {} or {}, got {}",
+                CUSTODIAN_IN_TOTO_PREDICATE_TYPE,
+                CUSTODIAN_HUMAN_APPROVAL_PREDICATE_TYPE,
+                sanitize_terminal(predicate_type)
+            ),
+            false,
+            false,
+            false,
+            true,
+            String::new(),
+            String::new(),
+        );
     };
 
     if envelope.signatures.is_empty() {
@@ -436,7 +747,7 @@ pub fn verify_dsse_in_toto(
         not_expired: true,
         expected_sha256,
         recorded_sha256,
-        reason: "VERIFIED: Standard in-toto Statement v1 DSSEv1 PAE Ed25519 signature, subject digest, and freshness are cryptographically intact.".to_string(),
+        reason: verified_label,
     }
 }
 
@@ -1283,5 +1594,49 @@ mod tests {
 
         // 4. Unpinned empty policy MUST fail closed
         assert!(!verify_dsse_in_toto(&env, &VerifyPolicy::strict_pinned(vec![])).valid);
+    }
+
+    #[test]
+    fn human_approval_dsse_binds_cert_blocks_block_override_and_verifies_pinned() {
+        let (ci_priv, ci_pub) = generate_keypair_hex();
+        let policy = VerifyPolicy::strict_pinned(vec![ci_pub]);
+
+        // 1. Blocked cert CANNOT be approved (security invariant)
+        let blocked_cert = sign_certificate(sample_bundle(), Some(&ci_priv)).unwrap();
+        assert!(build_human_approval(
+            &blocked_cert,
+            "alice",
+            HumanReviewDecision::Approved,
+            "attempting override"
+        )
+        .is_err());
+
+        // 2. HUMAN_EVIDENCE_REVIEW cert CAN be approved and signed as in-toto DSSE
+        let mut review_bundle = sample_bundle();
+        review_bundle.decision = GateDecision::HumanEvidenceReview;
+        review_bundle.trust_score = 100;
+        let review_cert = sign_certificate(review_bundle, Some(&ci_priv)).unwrap();
+
+        let approval = build_human_approval(
+            &review_cert,
+            "alice@security",
+            HumanReviewDecision::Approved,
+            "Verified Tier 3 authz changes and 100% obligation coverage.",
+        )
+        .unwrap();
+        let dsse = sign_human_approval_dsse(&approval, Some(&ci_priv)).unwrap();
+        let dsse_json = serde_json::to_string(&dsse).unwrap();
+
+        let verified = verify_any_certificate_json(&dsse_json, &policy).unwrap();
+        assert!(verified.valid, "expected valid approval: {}", verified.reason);
+        assert!(verified.reason.contains("VERIFIED HUMAN REVIEW (APPROVED)"));
+        assert!(verified.reason.contains("alice@security"));
+
+        // 3. Replaying approval against a different repo digest MUST fail
+        let mut strict_target = policy.clone();
+        strict_target.expected_target_sha256 = Some("deadbeef".to_string());
+        let mismatch = verify_any_certificate_json(&dsse_json, &strict_target).unwrap();
+        assert!(!mismatch.valid);
+        assert!(mismatch.reason.contains("TARGET_MISMATCH"));
     }
 }

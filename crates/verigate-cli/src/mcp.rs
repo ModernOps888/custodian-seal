@@ -20,16 +20,25 @@ use verigate_core::{
 };
 use verigate_oracle::audit_test_oracle;
 use verigate_sandbox::SandboxConfig;
-use verigate_server::{run_verification_pipeline, RunLedger, VerifyOptions};
+use verigate_server::{run_verification_pipeline, RunLedger, VerifyOptions, WorkspaceRegistry};
 use zeroize::Zeroizing;
 
 const MAX_MCP_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 pub struct McpConfig {
     pub workspace_roots: Vec<PathBuf>,
+    pub denied_roots: Vec<PathBuf>,
+    pub workspace_registry_path: PathBuf,
+    pub lock_workspaces: bool,
     pub ledger_path: PathBuf,
     pub signing_key_hex: Option<Zeroizing<String>>,
     pub trusted_public_keys: Vec<String>,
+}
+
+fn effective_mcp_roots(cfg: &McpConfig) -> Vec<PathBuf> {
+    let reg = WorkspaceRegistry::new(cfg.workspace_registry_path.clone());
+    reg.resolve_effective(&cfg.workspace_roots, &cfg.denied_roots, !cfg.lock_workspaces)
+        .0
 }
 
 fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Option<String>> {
@@ -62,9 +71,9 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Opt
 }
 
 pub fn serve_mcp_stdio(cfg: &McpConfig) -> Result<()> {
-    if cfg.workspace_roots.is_empty() {
+    if effective_mcp_roots(cfg).is_empty() && cfg.workspace_roots.is_empty() {
         return Err(anyhow!(
-            "MCP server requires at least one --workspace-root allowlist directory"
+            "MCP server requires at least one --workspace-root or registered workspace"
         ));
     }
     let ledger = RunLedger::new(cfg.ledger_path.clone());
@@ -308,7 +317,8 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &McpConfig, ledger: &RunLedger) 
     match name {
         "verigate_verify" => {
             let repo_raw = PathBuf::from(require_non_empty_str(args, "repo_path")?);
-            let repo = canonicalize_within_root(&repo_raw, &cfg.workspace_roots)?;
+            let allowed = effective_mcp_roots(cfg);
+            let repo = canonicalize_within_root(&repo_raw, &allowed)?;
             let opts = VerifyOptions {
                 pr_metadata_text: args
                     .get("pr_metadata")
@@ -361,7 +371,8 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &McpConfig, ledger: &RunLedger) 
         }
         "verigate_autopoison" => {
             let repo_raw = PathBuf::from(require_non_empty_str(args, "repo_path")?);
-            let repo = canonicalize_within_root(&repo_raw, &cfg.workspace_roots)?;
+            let allowed = effective_mcp_roots(cfg);
+            let repo = canonicalize_within_root(&repo_raw, &allowed)?;
             let diff_lines = args
                 .get("diff_text")
                 .and_then(|v| v.as_str())
@@ -396,7 +407,8 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &McpConfig, ledger: &RunLedger) 
         }
         "verigate_audit_oracle" => {
             let repo_raw = PathBuf::from(require_non_empty_str(args, "repo_path")?);
-            let repo = canonicalize_within_root(&repo_raw, &cfg.workspace_roots)?;
+            let allowed = effective_mcp_roots(cfg);
+            let repo = canonicalize_within_root(&repo_raw, &allowed)?;
             let has_authz = args
                 .get("has_authz_surface")
                 .and_then(|v| v.as_bool())

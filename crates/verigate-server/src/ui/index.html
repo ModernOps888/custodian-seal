@@ -48,7 +48,20 @@
         </button>
       </nav>
 
-      <div class="rail-section-label">ALLOWED WORKSPACES</div>
+      <div class="rail-section-head">
+        <span class="rail-section-label">ALLOWED WORKSPACES</span>
+        <button type="button" class="rail-add-btn" id="btn-toggle-add-workspace" title="Add a local repository folder">+ Add</button>
+      </div>
+      <div class="workspace-add-drawer" id="workspace-add-drawer" hidden>
+        <div class="ws-drawer-row">
+          <button type="button" class="btn-secondary btn-xs grow" id="btn-browse-workspace">Browse Folder...</button>
+        </div>
+        <div class="ws-drawer-row">
+          <input type="text" id="input-add-workspace-path" class="ws-path-input mono" placeholder="C:\path\to\repo" aria-label="Workspace directory path" />
+          <button type="button" class="btn-primary btn-xs" id="btn-confirm-add-workspace">Add</button>
+        </div>
+        <div class="ws-drawer-msg" id="workspace-add-msg" hidden></div>
+      </div>
       <div class="repo-list" id="sidebar-repo-list">
         <div class="repo-empty">Loading configured roots...</div>
       </div>
@@ -97,6 +110,48 @@
           <div class="vb-meta">
             <span class="mono" id="banner-target">No target loaded</span>
             <span class="mono" id="banner-timestamp"></span>
+          </div>
+        </section>
+
+        <!-- HUMAN REVIEW & CRYPTOGRAPHIC SIGN-OFF PANEL -->
+        <section class="human-review-panel" id="human-review-panel" hidden aria-live="polite">
+          <div id="human-review-form-wrap" hidden>
+            <div class="hr-head">
+              <div>
+                <strong class="hr-title">Human Sign-Off Required (in-toto DSSE Attestation)</strong>
+                <p class="hr-sub" id="hr-form-sub">Inspect the findings, obligations, and kill ledger below, then sign an Ed25519 human-approval attestation bound to this exact certificate SHA-256. AI agents cannot invoke this over MCP.</p>
+              </div>
+              <span class="mono count-chip" id="hr-bound-sha">Cert: --</span>
+            </div>
+            <form id="human-review-form" class="hr-form">
+              <label class="field hr-reviewer-field">
+                <span>Reviewer</span>
+                <input type="text" id="input-reviewer" placeholder="your-name or email" maxlength="128" required />
+              </label>
+              <label class="field grow">
+                <span>Review Note (required justification bound inside signed attestation)</span>
+                <input type="text" id="input-review-note" placeholder="e.g. Inspected Tier 3 authz diff and 100% edge-case obligations; approved for merge." maxlength="2000" required />
+              </label>
+              <div class="hr-buttons">
+                <button type="button" class="btn-approve" id="btn-human-approve">Approve &amp; Sign Seal</button>
+                <button type="button" class="btn-reject" id="btn-human-reject">Reject</button>
+              </div>
+            </form>
+            <div class="hr-status" id="hr-status-msg" hidden></div>
+          </div>
+
+          <div id="human-review-receipt-wrap" class="hr-receipt" hidden>
+            <div class="hr-receipt-left">
+              <span class="verdict-stamp pass" id="hr-receipt-badge">HUMAN APPROVED</span>
+              <div class="hr-receipt-copy">
+                <strong id="hr-receipt-headline">Signed by reviewer</strong>
+                <p id="hr-receipt-note"></p>
+              </div>
+            </div>
+            <div class="hr-receipt-actions">
+              <button type="button" class="btn-ghost" id="btn-copy-approval-dsse">Copy Approval DSSE</button>
+              <button type="button" class="btn-secondary btn-sm" id="btn-verify-approval-dsse">Verify Approval -&gt;</button>
+            </div>
           </div>
         </section>
 
@@ -202,19 +257,29 @@
             <div class="panel-header compact">
               <div>
                 <h2>Run Repository Verification</h2>
-                <p class="muted">Pick a configured repository from the sidebar or path field below. Runs completely offline on this machine.</p>
+                <p class="muted" id="target-mode-hint">Pick a configured workspace on the left or verify a public GitHub URL in a temporary zero-hook shallow clone.</p>
               </div>
-              <div class="mode-toggle" role="group" aria-label="Verification Mode">
-                <button type="button" class="mode-btn active" id="mode-full">Full Autopoisoning</button>
-                <button type="button" class="mode-btn" id="mode-fast">Fast Static + Oracle</button>
+              <div class="control-toggles">
+                <div class="mode-toggle" role="group" aria-label="Target Source">
+                  <button type="button" class="mode-btn active" id="target-local">Local Workspace</button>
+                  <button type="button" class="mode-btn" id="target-github">GitHub Repo</button>
+                </div>
+                <div class="mode-toggle" role="group" aria-label="Verification Mode">
+                  <button type="button" class="mode-btn active" id="mode-full">Full Autopoisoning</button>
+                  <button type="button" class="mode-btn" id="mode-fast">Fast Static + Oracle</button>
+                </div>
               </div>
             </div>
 
             <form id="verify-form" class="assay-form">
               <div class="form-row">
-                <label class="field grow">
-                  <span>Target Repository Path (confined to allowed workspace roots)</span>
+                <label class="field grow" id="field-local-path">
+                  <span>Target Workspace Path (confined to allowed workspace roots)</span>
                   <input type="text" id="input-repo-path" placeholder="Select from left sidebar or enter allowed path..." required />
+                </label>
+                <label class="field grow" id="field-github-url" hidden>
+                  <span>Public GitHub URL (https://github.com/owner/repo, /tree/branch, or /pull/N)</span>
+                  <input type="text" id="input-github-url" placeholder="https://github.com/ModernOps888/custodian-seal" />
                 </label>
                 <label class="field narrow" id="field-max-poisons">
                   <span>Max Poisons</span>

@@ -127,6 +127,42 @@ impl GateDecision {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HumanReviewDecision {
+    Approved,
+    Rejected,
+}
+
+impl HumanReviewDecision {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Approved => "APPROVED",
+            Self::Rejected => "REJECTED",
+        }
+    }
+}
+
+/// Cryptographically signed human-in-the-loop sign-off bound to a specific verification
+/// certificate SHA-256 and repository snapshot SHA-256 (in-toto Statement v1 predicate).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HumanApprovalAttestation {
+    pub schema_version: String,
+    pub approval_id: String,
+    pub certificate_bundle_id: String,
+    pub certificate_sha256: String,
+    pub target_name: String,
+    pub target_sha256: String,
+    pub git_commit_sha: Option<String>,
+    pub risk_tier: RiskTier,
+    pub original_decision: GateDecision,
+    pub reviewer: String,
+    pub decision: HumanReviewDecision,
+    pub rationale: String,
+    pub reviewed_at_utc: String,
+    pub expires_at_utc: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Finding {
     pub rule_id: String,
