@@ -20,7 +20,7 @@ use verigate_core::{
     Finding, GateDecision, RiskTier, Severity, SignedVerificationCertificate,
     UpstreamAttestationRef, VerificationBundle, PRODUCT_NAME, SCHEMA_VERSION, TOOL_VERSION,
 };
-use verigate_oracle::{audit_test_oracle, compile_spec_claim_dag};
+use verigate_oracle::{audit_spec_omitted_guards, audit_test_oracle, compile_spec_claim_dag};
 use verigate_sandbox::{SandboxBackend, SandboxConfig};
 use zeroize::Zeroizing;
 
@@ -298,7 +298,16 @@ pub fn run_verification_pipeline(
         }
     }
 
-    // Count ALL critical static/trojan/oversized violations for Claim DAG
+    let ap_metrics = autopoison_report.as_ref().map(|r| r.metrics.clone());
+    // Layer 3B: Explicit SPEC.md Omitted-Guard Audit (defeats never-written security checks!)
+    findings.extend(audit_spec_omitted_guards(
+        opts.spec_text.as_deref(),
+        ap_metrics.as_ref(),
+        oracle_metrics.as_ref(),
+        &static_summary.findings,
+    ));
+
+    // Count ALL critical static/trojan/oversized/omitted-spec-guard violations for Claim DAG
     let total_static_critical = findings
         .iter()
         .filter(|f| {
@@ -310,7 +319,6 @@ pub fn run_verification_pipeline(
         })
         .count();
 
-    let ap_metrics = autopoison_report.as_ref().map(|r| r.metrics.clone());
     let claim_dag = compile_spec_claim_dag(
         opts.spec_text.as_deref(),
         ap_metrics.as_ref(),

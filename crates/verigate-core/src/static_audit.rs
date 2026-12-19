@@ -58,7 +58,7 @@ fn static_rules() -> &'static [StaticRule] {
                 id: "VG-VAC-001",
                 category: "formal_vacuity",
                 severity: Severity::Critical,
-                regex: Regex::new(r"(?s)\b(?:sorry|sorryAx|Admitted\.|admit\.|axiom\s+\w+|Axiom\s+\w+|assume\s+(?:\{:axiom\}\s*)?false|assume\s*\(\s*false\s*\)|admit\s*\(\s*\))|\{:verify\s+false\}|#\[\s*verifier::external_body\s*\]")
+                regex: Regex::new(r"(?s)\b(?:sorry|sorryAx|Admitted\.|admit\.|axiom\s+\w+|Axiom\s+\w+|Parameter\s+\w+|assume\s+(?:\{:axiom\}\s*)?false|assume\s*\(\s*false\s*\)|kani::assume\s*\(\s*false\s*\)|admit\s*\(\s*\))|\{:verify\s+false\}|#\[\s*verifier::external_body\s*\]")
                     .expect("valid VG-VAC-001 regex"),
                 extensions: &["lean", "v", "dfy", "rs"],
                 match_dotfiles: &[],
@@ -344,6 +344,265 @@ fn is_benign_sec002_line(raw_line: &str) -> bool {
     false
 }
 
+fn authz_identity_cmp_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\b([A-Za-z_][A-Za-z0-9_.]*)\s*(?:===|!==|==|!=)\s*([A-Za-z_][A-Za-z0-9_.]*)\b")
+            .expect("valid authz identity comparison regex")
+    })
+}
+
+fn fin_lower_bound_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\b([A-Za-z0-9_.]*(?:amount|payout|refund|price|balance|fee|withdraw|deposit|transfer_amt|total)[A-Za-z0-9_.]*)\s*(?:<=|<)\s*0(?:\.0+)?\b")
+            .expect("valid financial lower-bound regex")
+    })
+}
+
+fn is_authz_identity_ident(ident: &str) -> bool {
+    let lower = ident.to_ascii_lowercase();
+    let leaf = lower.rsplit('.').next().unwrap_or(&lower);
+    [
+        "tenant",
+        "owner_id",
+        "owner_tenant",
+        "caller_tenant",
+        "resource_tenant",
+        "record_owner",
+        "account_owner",
+        "org_id",
+        "workspace_owner",
+        "user_id",
+        "caller_id",
+        "actor_id",
+        "subject_id",
+    ]
+    .iter()
+    .any(|stem| leaf.contains(stem))
+}
+
+fn is_literal_or_constant_ident(ident: &str) -> bool {
+    let leaf = ident.rsplit('.').next().unwrap_or(ident);
+    let lower = leaf.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "none" | "null" | "undefined" | "true" | "false" | "nil" | "ok" | "err" | "some" | "self"
+    ) {
+        return true;
+    }
+    // Uppercase enum/constant like ADMIN, ROLE_USER, Status::Active
+    if ident.contains("::")
+        || leaf
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+    {
+        return true;
+    }
+    false
+}
+
+fn is_function_boundary(line: &str) -> bool {
+    let t = line.trim_start();
+    t.starts_with("def ")
+        || t.starts_with("async def ")
+        || t.starts_with("fn ")
+        || t.starts_with("pub fn ")
+        || t.starts_with("pub async fn ")
+        || t.starts_with("async fn ")
+        || t.starts_with("function ")
+        || t.starts_with("export function ")
+        || t.starts_with("export async function ")
+        || t.starts_with("func ")
+}
+
+fn has_null_or_empty_guard(window: &str, lhs: &str, rhs: &str) -> bool {
+    let lower = window.to_ascii_lowercase();
+    let lhs_l = lhs.to_ascii_lowercase();
+    let rhs_l = rhs.to_ascii_lowercase();
+    let mentions_either = lower.contains(&lhs_l) || lower.contains(&rhs_l);
+    if !mentions_either {
+        return false;
+    }
+    // Explicit non-null / non-empty checks in Python, TS/JS, Rust, or Go
+    let generic_guard = lower.contains("is none")
+        || lower.contains("is not none")
+        || lower.contains("== none")
+        || lower.contains("!= none")
+        || lower.contains("=== null")
+        || lower.contains("!== null")
+        || lower.contains("== null")
+        || lower.contains("!= null")
+        || lower.contains("=== undefined")
+        || lower.contains("!== undefined")
+        || lower.contains("== nil")
+        || lower.contains("!= nil")
+        || lower.contains(".is_empty()")
+        || lower.contains(".trim()")
+        || lower.contains("is_none()")
+        || lower.contains("is_some()")
+        || lower.contains("len(")
+        || lower.contains(".length")
+        || lower.contains("isinstance(")
+        || lower.contains("require_non_empty")
+        || lower.contains("non_empty")
+        || lower.contains("!= \"\"")
+        || lower.contains("== \"\"")
+        || lower.contains("!= ''")
+        || lower.contains("== ''")
+        || lower.contains("ok_or(")
+        || lower.contains("some(");
+    if generic_guard {
+        return true;
+    }
+    // Truthiness negation guard directly on either operand (`if not caller_tenant`, `if (!callerTenant)`)
+    for op in [&lhs_l, &rhs_l] {
+        if lower.contains(&format!("not {op}"))
+            || lower.contains(&format!("!{op}"))
+            || lower.contains(&format!("bool({op})"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detects omitted defensive guards that AST mutation alone cannot test because the guard was
+/// never written in the first place:
+/// - `VG-AUTHZ-NULL-BYPASS`: symmetric null/empty identity equality (`None == None` / `"" == ""`)
+/// - `VG-FIN-NAN-BYPASS`: float financial lower-bound (`amount <= 0`) missing `isfinite`/NaN check
+fn audit_omitted_guard_bypasses(
+    path: &str,
+    ext: &str,
+    code_only: &str,
+    raw_lines: &[&str],
+    findings: &mut Vec<Finding>,
+) {
+    let supported = matches!(
+        ext,
+        "py" | "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" | "rs" | "go"
+    );
+    if !supported {
+        return;
+    }
+
+    let code_lines: Vec<&str> = code_only.lines().collect();
+
+    for (idx, line) in code_lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        // Collect preceding lines within the same function (up to 16 lines back)
+        let mut func_start = idx;
+        let lookback_floor = idx.saturating_sub(16);
+        let mut cur = idx;
+        while cur > lookback_floor {
+            cur -= 1;
+            func_start = cur;
+            if is_function_boundary(code_lines[cur]) {
+                break;
+            }
+        }
+        let fn_window = code_lines[func_start..=idx].join("\n");
+        let raw_window = raw_lines
+            .get(func_start..=idx)
+            .map(|s| s.join("\n"))
+            .unwrap_or_default();
+
+        // 1. VG-AUTHZ-NULL-BYPASS: unguarded tenant/owner identity equality (`None == None` / `"" == ""`)
+        let is_conditional = trimmed.starts_with("if ")
+            || trimmed.starts_with("if(")
+            || trimmed.starts_with("elif ")
+            || trimmed.starts_with("else if")
+            || trimmed.starts_with("return ")
+            || trimmed.contains(" && ")
+            || trimmed.contains(" || ")
+            || trimmed.contains(" and ")
+            || trimmed.contains(" or ");
+        if is_conditional {
+            for cap in authz_identity_cmp_re().captures_iter(line) {
+                let lhs = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+                let rhs = cap.get(2).map(|m| m.as_str()).unwrap_or("");
+                if lhs == rhs
+                    || is_literal_or_constant_ident(lhs)
+                    || is_literal_or_constant_ident(rhs)
+                {
+                    continue;
+                }
+                if !(is_authz_identity_ident(lhs) || is_authz_identity_ident(rhs)) {
+                    continue;
+                }
+                // Check raw_window too so string literal checks (`!= ""` / `!= ''`) masked in code_only are seen!
+                if !has_null_or_empty_guard(&raw_window, lhs, rhs) {
+                    let raw_line = raw_lines.get(idx).copied().unwrap_or("");
+                    findings.push(Finding {
+                        rule_id: "VG-AUTHZ-NULL-BYPASS".to_string(),
+                        category: "security_authz".to_string(),
+                        severity: Severity::Critical,
+                        file: path.to_string(),
+                        line: idx + 1,
+                        message: format!(
+                            "Unguarded identity comparison (`{lhs}` vs `{rhs}`) allows symmetric null/empty bypass (`None == None` or `\"\" == \"\"`)"
+                        ),
+                        evidence: raw_line.trim().chars().take(140).collect(),
+                        remediation: format!(
+                            "Explicitly reject null/None/empty `{lhs}` and `{rhs}` before comparing equality (e.g., `if not {lhs} or not {rhs}: raise PermissionError(...)`)."
+                        ),
+                    });
+                    break;
+                }
+            }
+        }
+
+        // 2. VG-FIN-NAN-BYPASS: floating-point financial lower-bound (`amount <= 0`) without finiteness guard
+        if fin_lower_bound_re().is_match(line) {
+            let fn_lower = fn_window.to_ascii_lowercase();
+            let raw_lower = raw_window.to_ascii_lowercase();
+            let is_integer_or_decimal = fn_lower.contains(": int")
+                || fn_lower.contains("i64")
+                || fn_lower.contains("u64")
+                || fn_lower.contains("i128")
+                || fn_lower.contains("u128")
+                || fn_lower.contains("i32")
+                || fn_lower.contains("u32")
+                || fn_lower.contains("usize")
+                || fn_lower.contains("isize")
+                || fn_lower.contains("bigint")
+                || fn_lower.contains("decimal")
+                || fn_lower.contains("cents")
+                || fn_lower.contains("minor_units")
+                || fn_lower.contains("int64")
+                || fn_lower.contains("uint64");
+            let is_float_or_js_num = matches!(ext, "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs")
+                || fn_lower.contains("float")
+                || fn_lower.contains("f64")
+                || fn_lower.contains("f32")
+                || (ext == "py" && !is_integer_or_decimal);
+            let has_nan_guard = raw_lower.contains("isfinite")
+                || raw_lower.contains("is_finite")
+                || raw_lower.contains("isnan")
+                || raw_lower.contains("is_nan")
+                || raw_lower.contains("isinstance(");
+
+            if is_float_or_js_num && !is_integer_or_decimal && !has_nan_guard {
+                let raw_line = raw_lines.get(idx).copied().unwrap_or("");
+                findings.push(Finding {
+                    rule_id: "VG-FIN-NAN-BYPASS".to_string(),
+                    category: "security_financial".to_string(),
+                    severity: Severity::High,
+                    file: path.to_string(),
+                    line: idx + 1,
+                    message: "Floating-point financial lower-bound check (`<= 0` / `< 0`) omits finiteness guard; `NaN <= 0` evaluates False and bypasses validation".to_string(),
+                    evidence: raw_line.trim().chars().take(140).collect(),
+                    remediation: "Validate `math.isfinite(amount)` / `Number.isFinite(amount)` / `amount.is_finite()` before bound checks, or store money as integer minor units (`cents`) / `Decimal`.".to_string(),
+                });
+            }
+        }
+    }
+}
+
 pub fn audit_repository_static(files: &[(String, String)]) -> StaticAuditSummary {
     let rules = static_rules();
     let mut findings = Vec::new();
@@ -450,6 +709,9 @@ pub fn audit_repository_static(files: &[(String, String)]) -> StaticAuditSummary
                 }
             }
         }
+        if !is_test {
+            audit_omitted_guard_bypasses(path, &ext, &code_only, &raw_lines, &mut findings);
+        }
     }
 
     let critical_count = findings
@@ -518,5 +780,72 @@ mod tests {
         assert!(!summary.findings.iter().any(|f| f.file == "safe.ts"));
         assert!(!summary.findings.iter().any(|f| f.file == "clean_app.ts"));
         assert!(!summary.findings.iter().any(|f| f.file == "metrics.rs"));
+    }
+
+    #[test]
+    fn catches_symmetric_null_authz_and_float_nan_bypasses_without_false_positives() {
+        let files = vec![
+            (
+                "vuln_payout.py".into(),
+                r#"def authorize_payout(caller_tenant, owner_tenant, amount: float):
+    if caller_tenant != owner_tenant:
+        raise PermissionError("forbidden")
+    if amount <= 0:
+        raise ValueError("invalid")
+    return amount
+"#
+                .into(),
+            ),
+            (
+                "hardened_payout.py".into(),
+                r#"import math
+def authorize_payout(caller_tenant, owner_tenant, amount: float):
+    if not caller_tenant or not owner_tenant:
+        raise PermissionError("missing tenant")
+    if caller_tenant != owner_tenant:
+        raise PermissionError("forbidden")
+    if not math.isfinite(amount) or amount <= 0:
+        raise ValueError("invalid")
+    return amount
+"#
+                .into(),
+            ),
+            (
+                "hardened_cents.rs".into(),
+                r#"pub fn debit(caller_tenant: &str, owner_tenant: &str, amount_cents: i64) -> Result<i64, &'static str> {
+    if caller_tenant.is_empty() || owner_tenant.is_empty() { return Err("empty"); }
+    if caller_tenant != owner_tenant { return Err("forbidden"); }
+    if amount_cents <= 0 { return Err("invalid"); }
+    Ok(amount_cents)
+}
+"#
+                .into(),
+            ),
+            (
+                "rocq_proof.v".into(),
+                "Parameter magic_oracle : Prop.\n".into(),
+            ),
+        ];
+        let summary = audit_repository_static(&files);
+        assert!(summary
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "VG-AUTHZ-NULL-BYPASS" && f.file == "vuln_payout.py"));
+        assert!(summary
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "VG-FIN-NAN-BYPASS" && f.file == "vuln_payout.py"));
+        assert!(summary
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "VG-VAC-001" && f.file == "rocq_proof.v"));
+        assert!(!summary
+            .findings
+            .iter()
+            .any(|f| f.file == "hardened_payout.py"));
+        assert!(!summary
+            .findings
+            .iter()
+            .any(|f| f.file == "hardened_cents.rs"));
     }
 }

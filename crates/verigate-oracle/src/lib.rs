@@ -415,6 +415,125 @@ pub fn audit_test_oracle(files: &[(String, String)], has_authz_surface: bool) ->
     }
 }
 
+/// Verifies explicit `SPEC.md` security obligations against executed AST autopoisoning sites,
+/// static omitted-guard findings, and test oracle boundaries so a **never-written security guard**
+/// cannot silently escape mutation testing.
+pub fn audit_spec_omitted_guards(
+    spec_text: Option<&str>,
+    autopoison: Option<&AutopoisonMetrics>,
+    oracle: Option<&OracleMetrics>,
+    static_findings: &[Finding],
+) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    let Some(spec) = spec_text else {
+        return findings;
+    };
+    let Some(ap) = autopoison else {
+        return findings;
+    };
+
+    let normative = normative_spec_re();
+    let mut requires_authz = false;
+    let mut requires_financial = false;
+    let mut requires_null_or_nan = false;
+
+    for line in spec.lines() {
+        let trimmed = line.trim().trim_start_matches(&['-', '*', ' '][..]).trim();
+        if trimmed.len() < 12 || trimmed.starts_with('#') || !normative.is_match(trimmed) {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("tenant")
+            || lower.contains("auth")
+            || lower.contains("admin")
+            || lower.contains("permission")
+            || lower.contains("unauthorized")
+            || lower.contains("cross-tenant")
+        {
+            requires_authz = true;
+        }
+        if lower.contains("negative")
+            || lower.contains("zero")
+            || lower.contains("balance")
+            || lower.contains("amount")
+            || lower.contains("overdraft")
+            || lower.contains("refund")
+            || lower.contains("payout")
+        {
+            requires_financial = true;
+        }
+        if lower.contains("null")
+            || lower.contains("none")
+            || lower.contains("empty")
+            || lower.contains("nan")
+            || lower.contains("finite")
+        {
+            requires_null_or_nan = true;
+        }
+    }
+
+    if requires_authz && ap.authz_poisons_executed == 0 {
+        findings.push(Finding {
+            rule_id: "VG-SPEC-OMITTED-AUTHZ-GUARD".to_string(),
+            category: "spec_omitted_guard".to_string(),
+            severity: Severity::Critical,
+            file: "SPEC.md".to_string(),
+            line: 1,
+            message: "SPEC.md mandates authorization/tenant isolation, but AST autopoisoning found 0 executable authz guards in source code (omitted security check)".to_string(),
+            evidence: format!(
+                "authz_poisons_executed=0 across {} total executed poisons",
+                ap.total_poisons_executed
+            ),
+            remediation: "Implement explicit tenant/role authorization enforcement in code and add negative denial tests so SleeperAuthzBypass poisons execute and are killed.".to_string(),
+        });
+    }
+
+    if requires_financial && ap.financial_poisons_executed == 0 {
+        findings.push(Finding {
+            rule_id: "VG-SPEC-OMITTED-FINANCIAL-GUARD".to_string(),
+            category: "spec_omitted_guard".to_string(),
+            severity: Severity::Critical,
+            file: "SPEC.md".to_string(),
+            line: 1,
+            message: "SPEC.md mandates financial/amount/overdraft bounds, but AST autopoisoning found 0 executable financial guards in source code (omitted security check)".to_string(),
+            evidence: format!(
+                "financial_poisons_executed=0 across {} total executed poisons",
+                ap.total_poisons_executed
+            ),
+            remediation: "Implement explicit amount/balance/overdraft boundary guards in code and add 0, -1, and overdraft tests so SleeperFinancialGuard poisons execute and are killed.".to_string(),
+        });
+    }
+
+    if requires_null_or_nan {
+        let has_static_bypass = static_findings
+            .iter()
+            .any(|f| f.rule_id == "VG-AUTHZ-NULL-BYPASS" || f.rule_id == "VG-FIN-NAN-BYPASS");
+        let missing_null_or_empty_tests = oracle
+            .map(|o| {
+                o.missing_obligations
+                    .iter()
+                    .any(|m| m == "NULL_NONE_BOUNDARY" || m == "EMPTY_INPUT_BOUNDARY")
+            })
+            .unwrap_or(false);
+        if has_static_bypass || missing_null_or_empty_tests {
+            findings.push(Finding {
+                rule_id: "VG-SPEC-OMITTED-BOUNDARY-GUARD".to_string(),
+                category: "spec_omitted_guard".to_string(),
+                severity: Severity::High,
+                file: "SPEC.md".to_string(),
+                line: 1,
+                message: "SPEC.md mandates null/empty/NaN rejection, but code or test suite omits required boundary enforcement".to_string(),
+                evidence: format!(
+                    "static_null_or_nan_bypass={has_static_bypass}, missing_null_or_empty_tests={missing_null_or_empty_tests}"
+                ),
+                remediation: "Reject None/null/empty/NaN explicitly before equality or numeric bounds and cover each boundary in tests.".to_string(),
+            });
+        }
+    }
+
+    findings
+}
+
 /// Information-Firewalled Spec-to-Claim-DAG Compiler (Agent-as-a-Verifier `arXiv:2611.34132`).
 /// Strictly requires category-specific killed poisons before stamping domain spec claims `Verified`.
 pub fn compile_spec_claim_dag(
@@ -560,6 +679,10 @@ pub fn compile_spec_claim_dag(
                                 ap.authz_poisons_executed - ap.authz_poisons_killed
                             ),
                         ),
+                        Some(ap) if ap.authz_poisons_executed == 0 => (
+                            ObligationStatus::Unverified,
+                            "OMITTED GUARD: 0 executable authz guards found in code despite SPEC.md requirement".to_string(),
+                        ),
                         _ => (
                             ObligationStatus::Unverified,
                             "No authz sleeper poisons executed to certify this requirement"
@@ -596,6 +719,10 @@ pub fn compile_spec_claim_dag(
                                 ),
                             )
                         }
+                        Some(ap) if ap.financial_poisons_executed == 0 => (
+                            ObligationStatus::Unverified,
+                            "OMITTED GUARD: 0 executable financial/bound guards found in code despite SPEC.md requirement".to_string(),
+                        ),
                         _ => (
                             ObligationStatus::Unverified,
                             "No financial guard poisons executed for this clause".to_string(),
@@ -664,9 +791,13 @@ pub fn default_boundary_inputs() -> Vec<String> {
         "100".into(),
         "2147483647".into(),
         "-2147483648".into(),
+        "NaN".into(),
+        "Infinity".into(),
+        "-Infinity".into(),
         "".into(),
         " ".into(),
         "null".into(),
+        "None".into(),
         "[]".into(),
         "{}".into(),
     ]

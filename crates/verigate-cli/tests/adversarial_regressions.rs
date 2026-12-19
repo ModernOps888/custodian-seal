@@ -449,3 +449,112 @@ func Withdraw(callerTenant string, ownerTenant string, balance int64, amount int
         .any(|p| p.category == verigate_autopoison::PoisonCategory::SleeperFinancialGuard));
     assert!(verigate_core::is_test_path("billing_test.go"));
 }
+
+#[test]
+fn v03_omitted_spec_guards_symmetric_null_and_nan_bypasses() {
+    // 1. Omitted authz guard: code omits tenant enforcement entirely despite SPEC.md requirement
+    let omitted_dir = tempfile::tempdir().unwrap();
+    fs::write(
+        omitted_dir.path().join("payout.py"),
+        r#"def debit(balance_cents: int, amount_cents: int) -> int:
+    if amount_cents <= 0:
+        raise ValueError("invalid")
+    if amount_cents > balance_cents:
+        raise ValueError("overdraft")
+    return balance_cents - amount_cents
+"#,
+    )
+    .unwrap();
+    fs::write(
+        omitted_dir.path().join("test_payout.py"),
+        r#"import unittest
+from payout import debit
+class TestPayout(unittest.TestCase):
+    def test_bounds(self):
+        self.assertEqual(debit(100, 40), 60)
+        self.assertEqual(debit(100, 100), 0)
+        with self.assertRaises(ValueError):
+            debit(100, 0)
+        with self.assertRaises(ValueError):
+            debit(100, -1)
+        with self.assertRaises(ValueError):
+            debit(100, 101)
+"#,
+    )
+    .unwrap();
+    let spec = "- Payouts MUST reject unauthorized cross-tenant callers.\n- Payouts MUST reject zero, negative, or overdraft amounts.\n";
+    let (cert_omitted, _) = run_verification_pipeline(
+        omitted_dir.path(),
+        &VerifyOptions {
+            spec_text: Some(spec.to_string()),
+            max_poisons: 8,
+            ..VerifyOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(cert_omitted.bundle.decision, GateDecision::Block);
+    assert!(
+        cert_omitted
+            .bundle
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "VG-SPEC-OMITTED-AUTHZ-GUARD"),
+        "Expected VG-SPEC-OMITTED-AUTHZ-GUARD when SPEC.md mandates tenant check absent from code; findings: {:?}",
+        cert_omitted.bundle.findings
+    );
+
+    // 2. Symmetric None==None and float NaN bypasses caught even with green tests
+    let sym_dir = tempfile::tempdir().unwrap();
+    fs::write(
+        sym_dir.path().join("payout.py"),
+        r#"def debit(caller_tenant, owner_tenant, balance: float, amount: float) -> float:
+    if caller_tenant != owner_tenant:
+        raise PermissionError("forbidden")
+    if amount <= 0:
+        raise ValueError("invalid")
+    if amount > balance:
+        raise ValueError("overdraft")
+    return balance - amount
+"#,
+    )
+    .unwrap();
+    fs::write(
+        sym_dir.path().join("test_payout.py"),
+        r#"import unittest
+from payout import debit
+class TestPayout(unittest.TestCase):
+    def test_nominal(self):
+        self.assertEqual(debit("t1", "t1", 100.0, 25.0), 75.0)
+        with self.assertRaises(PermissionError):
+            debit("t2", "t1", 100.0, 10.0)
+        with self.assertRaises(ValueError):
+            debit("t1", "t1", 100.0, 0.0)
+        with self.assertRaises(ValueError):
+            debit("t1", "t1", 100.0, 101.0)
+"#,
+    )
+    .unwrap();
+    let (cert_sym, _) = run_verification_pipeline(
+        sym_dir.path(),
+        &VerifyOptions {
+            spec_text: Some(
+                "- Payouts MUST reject null/empty tenants and NaN or negative amounts.\n"
+                    .to_string(),
+            ),
+            skip_autopoison: true,
+            ..VerifyOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(cert_sym.bundle.decision, GateDecision::Block);
+    assert!(cert_sym
+        .bundle
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "VG-AUTHZ-NULL-BYPASS"));
+    assert!(cert_sym
+        .bundle
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "VG-FIN-NAN-BYPASS"));
+}
