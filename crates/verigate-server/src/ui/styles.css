@@ -383,6 +383,16 @@ kbd {
   min-width: 280px;
 }
 
+.vb-left .verdict-stamp {
+  flex-shrink: 0;
+  max-width: none;
+}
+
+.vb-copy {
+  flex: 1;
+  min-width: 0;
+}
+
 .vb-copy strong {
   display: block;
   font-size: 13.5px;
