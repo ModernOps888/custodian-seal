@@ -264,13 +264,15 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "verigate_verify_cert",
-            "description": "Strict fail-closed Ed25519 verifier supporting BOTH native Custodian Seal certificates AND standard in-toto Statement v1 DSSE PAE envelopes.",
+            "description": "Strict fail-closed Ed25519 verifier supporting BOTH native Custodian Seal certificates AND standard in-toto Statement v1 DSSE PAE envelopes (exposing artifact_kind, gate_decision, and human_decision).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "certificate_json": { "type": "string" },
                     "trusted_public_keys": { "type": "array", "items": { "type": "string" } },
-                    "expected_target_sha256": { "type": "string", "description": "Optional repository target_sha256 binding check" }
+                    "expected_target_sha256": { "type": "string", "description": "Optional repository target_sha256 binding check" },
+                    "require_human_approval": { "type": "boolean", "default": false, "description": "Fail closed unless artifact_kind is human_approval with decision approved" },
+                    "fail_on_blocked": { "type": "boolean", "default": false, "description": "Fail closed if gate_decision is block or human_decision is rejected" }
                 },
                 "required": ["certificate_json"]
             }
@@ -453,9 +455,37 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &McpConfig, ledger: &RunLedger) 
                 .and_then(|v| v.as_str())
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
-            Ok(serde_json::to_value(verify_any_certificate_json(
-                raw, &policy,
-            )?)?)
+            let mut check = verify_any_certificate_json(raw, &policy)?;
+            let require_human = args
+                .get("require_human_approval")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let fail_on_blocked = args
+                .get("fail_on_blocked")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if check.valid
+                && require_human
+                && (check.artifact_kind.as_deref() != Some("human_approval")
+                    || check.human_decision.as_deref() != Some("approved"))
+            {
+                check.valid = false;
+                check.reason = format!(
+                    "REQUIRE_HUMAN_APPROVAL_FAILED: expected approved human_approval DSSE, got artifact_kind={:?}, human_decision={:?}",
+                    check.artifact_kind, check.human_decision
+                );
+            } else if check.valid
+                && fail_on_blocked
+                && (check.gate_decision.as_deref() == Some("block")
+                    || check.human_decision.as_deref() == Some("rejected"))
+            {
+                check.valid = false;
+                check.reason = format!(
+                    "NON_PASSING_VERDICT: envelope carries non-passing verdict (gate_decision={:?}, human_decision={:?})",
+                    check.gate_decision, check.human_decision
+                );
+            }
+            Ok(serde_json::to_value(check)?)
         }
         "verigate_escalate" => {
             let kind: EscalationKind = serde_json::from_value(

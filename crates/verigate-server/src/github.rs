@@ -12,12 +12,14 @@
 //!    -c credential.interactive=never` + `GIT_TERMINAL_PROMPT=0` + `GIT_ALLOW_PROTOCOL=https`.
 
 use anyhow::{anyhow, Context, Result};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const CLONE_TIMEOUT_SECS: u64 = 45;
 const MAX_STDERR_CHARS: usize = 600;
+const MAX_GIT_PIPE_CAPTURE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GitHubRef {
@@ -199,11 +201,21 @@ pub fn parse_github_target(raw: &str) -> Result<GitHubTarget> {
 }
 
 fn hardened_git_cmd(empty_hooks_dir: &Path) -> Command {
+    let hooks_subdir = empty_hooks_dir.join("hooks");
+    let _ = std::fs::create_dir_all(&hooks_subdir);
+    let empty_gitconfig = empty_hooks_dir.join(".gitconfig");
+    if !empty_gitconfig.exists() {
+        let _ = std::fs::write(&empty_gitconfig, b"");
+    }
+
     let mut cmd = Command::new("git");
     cmd.env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", &empty_gitconfig)
         .env("GIT_ALLOW_PROTOCOL", "https")
         .env("GIT_LFS_SKIP_SMUDGE", "1")
+        .env_remove("GITHUB_TOKEN")
+        .env_remove("GH_TOKEN")
         .env_remove("GIT_ASKPASS")
         .env_remove("SSH_ASKPASS")
         .env_remove("GIT_SSH")
@@ -213,7 +225,7 @@ fn hardened_git_cmd(empty_hooks_dir: &Path) -> Command {
         .arg("-c")
         .arg("protocol.https.allow=always")
         .arg("-c")
-        .arg(format!("core.hooksPath={}", empty_hooks_dir.display()))
+        .arg(format!("core.hooksPath={}", hooks_subdir.display()))
         .arg("-c")
         .arg("core.fsmonitor=false")
         .arg("-c")
@@ -222,10 +234,75 @@ fn hardened_git_cmd(empty_hooks_dir: &Path) -> Command {
         .arg("submodule.recurse=false")
         .arg("-c")
         .arg("credential.interactive=never")
+        .arg("-c")
+        .arg("credential.helper=")
+        .arg("-c")
+        .arg("filter.lfs.clean=")
+        .arg("-c")
+        .arg("filter.lfs.smudge=")
+        .arg("-c")
+        .arg("filter.lfs.process=")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     cmd
+}
+
+fn spawn_git_pipe_reader<R: Read + Send + 'static>(
+    mut reader: R,
+    max_bytes: usize,
+) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut captured = Vec::with_capacity(2048);
+        let mut buf = [0u8; 4096];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let rem = max_bytes.saturating_sub(captured.len());
+                    if rem > 0 {
+                        captured.extend_from_slice(&buf[..n.min(rem)]);
+                    }
+                    // Keep draining past max_bytes so child git never blocks on a 4 KB pipe!
+                }
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&captured).into_owned()
+    })
+}
+
+fn join_git_reader_bounded(
+    handle: Option<std::thread::JoinHandle<String>>,
+    budget: Duration,
+) -> String {
+    let Some(h) = handle else {
+        return String::new();
+    };
+    let start = Instant::now();
+    while !h.is_finished() && start.elapsed() < budget {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if h.is_finished() {
+        h.join().unwrap_or_default()
+    } else {
+        String::new()
+    }
+}
+
+fn kill_git_process_tree(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        let pid = child.id();
+        let _ = Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn run_git_bounded(mut cmd: Command, timeout: Duration, step_label: &str) -> Result<String> {
@@ -233,28 +310,38 @@ fn run_git_bounded(mut cmd: Command, timeout: Duration, step_label: &str) -> Res
         .spawn()
         .with_context(|| format!("failed to start git for {step_label} (is git installed?)"))?;
 
+    let out_handle = child
+        .stdout
+        .take()
+        .map(|r| spawn_git_pipe_reader(r, MAX_GIT_PIPE_CAPTURE_BYTES));
+    let err_handle = child
+        .stderr
+        .take()
+        .map(|r| spawn_git_pipe_reader(r, MAX_GIT_PIPE_CAPTURE_BYTES));
+
     let start = Instant::now();
     loop {
-        if let Some(_status) = child.try_wait()? {
-            let out = child.wait_with_output()?;
-            if !out.status.success() {
-                let err_txt = String::from_utf8_lossy(&out.stderr);
-                let trimmed: String = err_txt.trim().chars().take(MAX_STDERR_CHARS).collect();
+        if let Some(status) = child.try_wait()? {
+            let stdout_txt = join_git_reader_bounded(out_handle, Duration::from_millis(500));
+            let stderr_txt = join_git_reader_bounded(err_handle, Duration::from_millis(500));
+            if !status.success() {
+                let trimmed: String = stderr_txt.trim().chars().take(MAX_STDERR_CHARS).collect();
                 return Err(anyhow!(
                     "git {step_label} failed (public repo required for tokenless fetch): {trimmed}"
                 ));
             }
-            return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string());
+            return Ok(stdout_txt.trim().to_string());
         }
         if start.elapsed() >= timeout {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_git_process_tree(&mut child);
+            let _ = join_git_reader_bounded(out_handle, Duration::from_millis(250));
+            let _ = join_git_reader_bounded(err_handle, Duration::from_millis(250));
             return Err(anyhow!(
                 "git {step_label} timed out after {}s",
                 timeout.as_secs()
             ));
         }
-        std::thread::sleep(Duration::from_millis(60));
+        std::thread::sleep(Duration::from_millis(40));
     }
 }
 
@@ -265,6 +352,10 @@ pub fn clone_github_ephemeral(target: &GitHubTarget) -> Result<ClonedGitHubRepo>
         .prefix("custodian-nohooks-")
         .tempdir()
         .context("creating isolated empty git hooks dir")?;
+    std::fs::create_dir_all(empty_hooks_tmp.path().join("hooks"))
+        .context("creating empty hooks subdir")?;
+    std::fs::write(empty_hooks_tmp.path().join(".gitconfig"), b"")
+        .context("creating isolated empty .gitconfig")?;
     let workspace_tmp = tempfile::Builder::new()
         .prefix("custodian-gh-")
         .tempdir()
@@ -280,6 +371,7 @@ pub fn clone_github_ephemeral(target: &GitHubTarget) -> Result<ClonedGitHubRepo>
                 "clone",
                 "--depth",
                 "1",
+                "--filter=blob:limit=4m",
                 "--no-local",
                 "--no-tags",
                 "--single-branch",
@@ -295,6 +387,7 @@ pub fn clone_github_ephemeral(target: &GitHubTarget) -> Result<ClonedGitHubRepo>
                 "clone",
                 "--depth",
                 "1",
+                "--filter=blob:limit=4m",
                 "--no-local",
                 "--no-tags",
                 "--single-branch",
@@ -317,6 +410,7 @@ pub fn clone_github_ephemeral(target: &GitHubTarget) -> Result<ClonedGitHubRepo>
                 "fetch",
                 "--depth",
                 "1",
+                "--filter=blob:limit=4m",
                 "--no-tags",
                 "--",
                 &url,
@@ -400,6 +494,66 @@ mod tests {
                 parse_github_target(bad).is_err(),
                 "expected rejection for `{bad}`"
             );
+        }
+    }
+
+    mod proptests {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(128))]
+
+            #[test]
+            fn prop_parse_github_target_never_panics_and_enforces_strict_host_and_no_flags(
+                raw in "\\PC{0,300}"
+            ) {
+                if let Ok(target) = parse_github_target(&raw) {
+                    prop_assert!(!target.owner.starts_with('-'));
+                    prop_assert!(!target.owner.starts_with('.'));
+                    prop_assert!(!target.owner.contains(".."));
+                    prop_assert!(!target.repo.starts_with('-'));
+                    prop_assert!(!target.repo.starts_with('.'));
+                    prop_assert!(!target.repo.contains(".."));
+                    let url = target.clone_url();
+                    prop_assert!(url.starts_with("https://github.com/"));
+                    prop_assert!(!url.contains('@'));
+                    prop_assert!(!url.contains('?'));
+                    prop_assert!(!url.contains('#'));
+                }
+            }
+
+            #[test]
+            fn prop_rejects_ssrf_hosts_schemes_and_git_flag_injections(
+                scheme in prop_oneof![
+                    Just("http://"),
+                    Just("file://"),
+                    Just("ssh://"),
+                    Just("git://"),
+                    Just("ftp://"),
+                    Just("ext::"),
+                ],
+                bad_host in prop_oneof![
+                    Just("127.0.0.1"),
+                    Just("localhost"),
+                    Just("169.254.169.254"),
+                    Just("github.com.attacker.tld"),
+                    Just("evil@github.com"),
+                ],
+                flag in "--[a-z0-9-]+=[a-z0-9/._-]{1,20}",
+                ident in "[a-zA-Z0-9_]{1,16}",
+            ) {
+                let u1 = format!("{scheme}github.com/{ident}/{ident}");
+                let u2 = format!("https://{bad_host}/{ident}/{ident}");
+                let u3 = format!("https://github.com/{flag}/{ident}");
+                let u4 = format!("https://github.com/{ident}/{flag}");
+                let u5 = format!("https://github.com/{ident}/{ident}/tree/{flag}");
+                prop_assert!(parse_github_target(&u1).is_err());
+                prop_assert!(parse_github_target(&u2).is_err());
+                prop_assert!(parse_github_target(&u3).is_err());
+                prop_assert!(parse_github_target(&u4).is_err());
+                prop_assert!(parse_github_target(&u5).is_err());
+            }
         }
     }
 }

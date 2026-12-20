@@ -23,7 +23,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use verigate_core::walker::{
-    is_forbidden_secret_or_vcs_entry, is_test_path, validate_safe_rel_path,
+    is_forbidden_secret_or_vcs_entry, is_symlink_or_reparse_meta, is_test_path,
+    validate_safe_rel_path,
 };
 
 const MAX_CAPTURE_BYTES: usize = 32 * 1024;
@@ -224,6 +225,8 @@ fn is_allowed_host_env_key(key: &str) -> bool {
     {
         return false;
     }
+    // NOTE: `CARGO_HOME` is intentionally EXCLUDED from the host passthrough allowlist so
+    // `~/.cargo/credentials.toml` (crates.io publish tokens) is NEVER exposed to child builds!
     matches!(
         up.as_str(),
         "PATH"
@@ -236,7 +239,6 @@ fn is_allowed_host_env_key(key: &str) -> bool {
             | "PROCESSOR_ARCHITECTURE"
             | "LANG"
             | "LC_ALL"
-            | "CARGO_HOME"
             | "RUSTUP_HOME"
             | "GOPATH"
             | "GOMODCACHE"
@@ -354,44 +356,43 @@ fn copy_hermetic_tree(
     Ok(())
 }
 
-/// Clears read-only flags ONLY on regular files/dirs owned inside TempDir without following symlinks.
-/// Uses owner-only mode `0o600`/`0o700` on Unix (zero world-writable files!).
+/// Clears read-only flags ONLY on regular files/dirs owned inside TempDir without following symlinks
+/// or Windows NTFS junctions. Uses owner-only mode `0o600`/`0o700` on Unix (zero world-writable files!).
 fn clear_readonly_nofollow(dir: &Path) {
     // Fix LOW-02: ensure parent directory itself is owner-accessible (0o700) BEFORE recursing!
     if let Ok(meta) = fs::symlink_metadata(dir) {
-        if !meta.file_type().is_symlink() {
-            let mut perms = meta.permissions();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                perms.set_mode(0o700);
-                let _ = fs::set_permissions(dir, perms);
-            }
-            #[cfg(not(unix))]
-            if perms.readonly() {
-                #[allow(clippy::permissions_set_readonly_false)]
-                perms.set_readonly(false);
-                let _ = fs::set_permissions(dir, perms);
-            }
+        if is_symlink_or_reparse_meta(&meta) {
+            return;
+        }
+        let mut perms = meta.permissions();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            perms.set_mode(0o700);
+            let _ = fs::set_permissions(dir, perms);
+        }
+        #[cfg(not(unix))]
+        if perms.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(dir, perms);
         }
     }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else {
+        let p = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&p) else {
             continue;
         };
-        if ft.is_symlink() {
+        if is_symlink_or_reparse_meta(&meta) {
             continue;
         }
-        let p = entry.path();
+        let ft = meta.file_type();
         if ft.is_dir() {
             clear_readonly_nofollow(&p);
-        } else if let Ok(meta) = fs::symlink_metadata(&p) {
-            if meta.file_type().is_symlink() {
-                continue;
-            }
+        } else {
             let mut perms = meta.permissions();
             if perms.readonly() {
                 #[cfg(unix)]
@@ -407,6 +408,89 @@ fn clear_readonly_nofollow(dir: &Path) {
                 let _ = fs::set_permissions(&p, perms);
             }
         }
+    }
+}
+
+/// Normalizes copied workspace directory and file permissions to `0o755`/`0o644` when running
+/// under `SandboxBackend::Docker` (`--user 65534:65534` + `--read-only` bind mount) so `nobody`
+/// inside the container can traverse directories and read source/test files even under strict host umask.
+fn normalize_permissions_for_docker(dir: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(dir)?;
+    if is_symlink_or_reparse_meta(&meta) {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let p = entry.path();
+        let meta = fs::symlink_metadata(&p)?;
+        if is_symlink_or_reparse_meta(&meta) {
+            continue;
+        }
+        if meta.is_dir() {
+            normalize_permissions_for_docker(&p)?;
+        } else if meta.is_file() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let cur_mode = meta.permissions().mode();
+                let target_mode = if (cur_mode & 0o111) != 0 {
+                    0o755
+                } else {
+                    0o644
+                };
+                let _ = fs::set_permissions(&p, fs::Permissions::from_mode(target_mode));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn unlink_isolated_cargo_cache_links(sandbox_tmp: &Path) {
+    let cargo_home = sandbox_tmp.join("cargo_home");
+    for sub in ["registry", "git"] {
+        let link_path = cargo_home.join(sub);
+        if let Ok(meta) = fs::symlink_metadata(&link_path) {
+            if is_symlink_or_reparse_meta(&meta) {
+                #[cfg(windows)]
+                {
+                    let _ = fs::remove_dir(&link_path);
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = fs::remove_file(&link_path);
+                }
+            }
+        }
+    }
+}
+
+fn link_readonly_dir_entry(src_dir: &Path, dst_link: &Path) {
+    if dst_link.exists() || fs::symlink_metadata(dst_link).is_ok() || !src_dir.is_dir() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let _ = std::os::unix::fs::symlink(src_dir, dst_link);
+    }
+    #[cfg(windows)]
+    {
+        let _ = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &dst_link.display().to_string(),
+                &src_dir.display().to_string(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
 }
 
@@ -461,6 +545,7 @@ pub struct HermeticWorkspace {
 
 impl Drop for HermeticWorkspace {
     fn drop(&mut self) {
+        unlink_isolated_cargo_cache_links(&self.sandbox_tmp);
         clear_readonly_nofollow(&self.root);
         clear_readonly_nofollow(&self.sandbox_tmp);
     }
@@ -674,6 +759,10 @@ impl HermeticWorkspace {
             ));
         }
 
+        // Normalize bind-mounted workspace permissions to 0o755/0o644 so UID 65534 (`nobody`)
+        // inside the read-only container can traverse and read test/source files cleanly.
+        normalize_permissions_for_docker(&self.root)?;
+
         let start = Instant::now();
         let mut cmd = Command::new("docker");
         cmd.args([
@@ -755,12 +844,16 @@ impl HermeticWorkspace {
                 cmd.env(k, v);
             }
         }
-        // Point HOME/USERPROFILE/TEMP strictly to empty sandbox_tmp (never expose host home/.ssh/.aws!)
+        // Point HOME/USERPROFILE/TEMP/CARGO_HOME strictly to isolated sandbox_tmp
+        // (NEVER expose host ~/.ssh, ~/.aws, or ~/.cargo/credentials.toml!)
+        let isolated_cargo_home = self.sandbox_tmp.join("cargo_home");
+        let _ = fs::create_dir_all(&isolated_cargo_home);
         cmd.env("HOME", &self.sandbox_tmp);
         cmd.env("USERPROFILE", &self.sandbox_tmp);
         cmd.env("TEMP", &self.sandbox_tmp);
         cmd.env("TMP", &self.sandbox_tmp);
         cmd.env("TMPDIR", &self.sandbox_tmp);
+        cmd.env("CARGO_HOME", &isolated_cargo_home);
         cmd.env("PYTHONDONTWRITEBYTECODE", "1");
         cmd.env("PYTHONHASHSEED", "0");
         cmd.env("PYTHONSAFEPATH", "1");
@@ -768,7 +861,29 @@ impl HermeticWorkspace {
         cmd.env("CI", "true");
         cmd.env("CUSTODIAN_SANDBOX", "1");
 
-        // For Rust/Cargo invocations, resolve explicit toolchain dirs without exposing host USERPROFILE
+        // Resolve host cargo home solely to prepend `~/.cargo/bin` to PATH and link crate caches
+        // (`registry` and `git` ONLY — NEVER `credentials.toml`, `credentials`, or `config.toml`!)
+        let host_home = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from);
+        let host_cargo_dir = std::env::var_os("CARGO_HOME")
+            .map(PathBuf::from)
+            .or_else(|| host_home.as_ref().map(|h| h.join(".cargo")));
+
+        if let Some(ref cargo_dir) = host_cargo_dir {
+            let cargo_bin = cargo_dir.join("bin");
+            if cargo_bin.is_dir() {
+                let mut paths = vec![cargo_bin];
+                if let Some(existing_path) = std::env::var_os("PATH") {
+                    paths.extend(std::env::split_paths(&existing_path));
+                }
+                if let Ok(joined) = std::env::join_paths(paths) {
+                    cmd.env("PATH", joined);
+                }
+            }
+        }
+
+        // For Rust/Cargo invocations, resolve toolchain & read-only crate caches without exposing credentials
         let is_cargo = command
             .first()
             .map(|b| {
@@ -777,20 +892,21 @@ impl HermeticWorkspace {
             })
             .unwrap_or(false);
         if is_cargo {
-            if let Some(host_home) =
-                std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
-            {
-                let home_pb = PathBuf::from(host_home);
+            if let Some(ref home_pb) = host_home {
                 if std::env::var_os("RUSTUP_HOME").is_none() {
                     let rustup = home_pb.join(".rustup");
                     if rustup.is_dir() {
                         cmd.env("RUSTUP_HOME", rustup);
                     }
                 }
-                if std::env::var_os("CARGO_HOME").is_none() {
-                    let cargo = home_pb.join(".cargo");
-                    if cargo.is_dir() {
-                        cmd.env("CARGO_HOME", cargo);
+            }
+            if let Some(ref cargo_dir) = host_cargo_dir {
+                if cargo_dir.is_dir() {
+                    for cache_sub in ["registry", "git"] {
+                        let host_sub = cargo_dir.join(cache_sub);
+                        if host_sub.is_dir() {
+                            link_readonly_dir_entry(&host_sub, &isolated_cargo_home.join(cache_sub));
+                        }
                     }
                 }
             }
@@ -850,6 +966,16 @@ impl HermeticWorkspace {
             }
             if start.elapsed() >= deadline {
                 timed_out = true;
+                #[cfg(windows)]
+                {
+                    let pid = child.id();
+                    let _ = Command::new("taskkill")
+                        .args(["/F", "/T", "/PID", &pid.to_string()])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
                 let _ = child.kill();
                 let _ = child.wait();
                 if let Some(ref name) = docker_container_name {
@@ -926,6 +1052,7 @@ mod tests {
         assert!(!is_allowed_host_env_key("DATABASE_URL"));
         assert!(!is_allowed_host_env_key("SSH_AUTH_SOCK"));
         assert!(!is_allowed_host_env_key("PYTHONPATH"));
+        assert!(!is_allowed_host_env_key("CARGO_HOME"));
         assert!(is_allowed_host_env_key("PATH"));
 
         let ws = HermeticWorkspace::prepare(src.path(), true).unwrap();
@@ -952,5 +1079,32 @@ mod tests {
         assert!(res.success, "stderr={}", res.stderr);
         assert!(!res.timed_out);
         assert!(res.stdout.len() <= MAX_CAPTURE_BYTES);
+    }
+
+    #[test]
+    fn isolated_cargo_home_never_exposes_host_credentials_toml() {
+        let src = tempfile::tempdir().unwrap();
+        fs::write(
+            src.path().join("check_cargo_home.py"),
+            "import os, pathlib, sys\nch = pathlib.Path(os.environ['CARGO_HOME'])\nassert not (ch / 'credentials.toml').exists(), 'LEAKED credentials.toml'\nassert not (ch / 'credentials').exists(), 'LEAKED credentials'\nprint('ISOLATED_CARGO_OK')\n",
+        )
+        .unwrap();
+
+        let ws = HermeticWorkspace::prepare(src.path(), false).unwrap();
+        normalize_permissions_for_docker(ws.root()).unwrap();
+        let cfg = SandboxConfig {
+            backend: SandboxBackend::Process,
+            timeout_ms: 8_000,
+            ..SandboxConfig::default()
+        };
+        let py = find_python_bin();
+        let res = ws
+            .execute(
+                &[py.into(), "-I".into(), "check_cargo_home.py".into()],
+                &cfg,
+            )
+            .unwrap();
+        assert!(res.success, "stderr={}", res.stderr);
+        assert_eq!(res.stdout.trim(), "ISOLATED_CARGO_OK");
     }
 }

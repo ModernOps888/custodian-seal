@@ -14,11 +14,15 @@ use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use verigate_core::walker::{
+    is_symlink_or_reparse_meta, path_has_blocked_credential_segment,
+    path_has_symlink_or_reparse_ancestor,
+};
 
 pub const WORKSPACES_SCHEMA_VERSION: &str = "custodian-workspaces/v1";
 const MAX_REGISTRY_WORKSPACES: usize = 64;
@@ -91,7 +95,7 @@ impl WorkspaceRegistry {
 
     pub fn load(&self) -> WorkspaceRegistryFile {
         if let Ok(meta) = fs::symlink_metadata(&self.path) {
-            if meta.file_type().is_symlink() {
+            if is_symlink_or_reparse_meta(&meta) {
                 return WorkspaceRegistryFile::default();
             }
         }
@@ -101,13 +105,33 @@ impl WorkspaceRegistry {
         serde_json::from_str(&raw).unwrap_or_default()
     }
 
+    fn persist_with_retry(mut tmp: tempfile::NamedTempFile, target: &Path) -> Result<()> {
+        let delays_ms = [10u64, 25, 50, 100, 200];
+        for (attempt, &delay_ms) in delays_ms.iter().enumerate() {
+            match tmp.persist(target) {
+                Ok(_) => return Ok(()),
+                Err(e) => {
+                    if attempt + 1 == delays_ms.len() {
+                        return Err(anyhow!(
+                            "atomic workspace registry write failed: {}",
+                            e.error
+                        ));
+                    }
+                    tmp = e.file;
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn save_locked(&self, data: &WorkspaceRegistryFile) -> Result<()> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("creating workspace registry dir {}", parent.display()))?;
         }
         if let Ok(meta) = fs::symlink_metadata(&self.path) {
-            if meta.file_type().is_symlink() {
+            if is_symlink_or_reparse_meta(&meta) {
                 return Err(anyhow!(
                     "refusing to write workspace registry through symlink {}",
                     self.path.display()
@@ -128,8 +152,7 @@ impl WorkspaceRegistry {
         tmp.write_all(json.as_bytes())?;
         tmp.write_all(b"\n")?;
         tmp.as_file().flush()?;
-        tmp.persist(&self.path)
-            .map_err(|e| anyhow!("atomic workspace registry write failed: {}", e.error))?;
+        Self::persist_with_retry(tmp, &self.path)?;
         Ok(())
     }
 
@@ -243,12 +266,12 @@ impl WorkspaceRegistry {
         let mut order: Vec<String> = Vec::new();
 
         for p in cli_roots {
-            if is_path_denied(p, &denied) {
+            let Ok(valid_canon) = validate_new_workspace_path(p, &denied) else {
                 continue;
-            }
-            let key = canonical_or_raw_key(p);
+            };
+            let key = norm_path_key(&valid_canon);
             if let std::collections::btree_map::Entry::Vacant(e) = merged.entry(key.clone()) {
-                let display = clean_display_path(p);
+                let display = clean_display_path(&valid_canon);
                 let label = Path::new(&display)
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -261,7 +284,7 @@ impl WorkspaceRegistry {
                     label,
                     source: "cli".to_string(),
                     removable: false,
-                    exists: p.is_dir(),
+                    exists: true,
                 });
             }
         }
@@ -269,19 +292,19 @@ impl WorkspaceRegistry {
         if include_registry {
             for entry in data.workspaces {
                 let p = PathBuf::from(&entry.path);
-                if is_path_denied(&p, &denied) {
+                let Ok(valid_canon) = validate_new_workspace_path(&p, &denied) else {
                     continue;
-                }
-                let key = canonical_or_raw_key(&p);
+                };
+                let key = norm_path_key(&valid_canon);
                 if let std::collections::btree_map::Entry::Vacant(e) = merged.entry(key.clone()) {
-                    let display = clean_display_path(&p);
+                    let display = clean_display_path(&valid_canon);
                     order.push(key);
                     e.insert(ResolvedWorkspaceItem {
                         path: display,
                         label: entry.label,
                         source: "registry".to_string(),
                         removable: true,
-                        exists: p.is_dir(),
+                        exists: true,
                     });
                 }
             }
@@ -357,9 +380,15 @@ pub fn validate_new_workspace_path(raw_path: &Path, denied_roots: &[PathBuf]) ->
     }
     let meta = fs::symlink_metadata(raw_path)
         .with_context(|| format!("directory not found: {}", raw_path.display()))?;
-    if meta.file_type().is_symlink() {
+    if is_symlink_or_reparse_meta(&meta) {
         return Err(anyhow!(
-            "refusing to register symlinked directory: {}",
+            "refusing to register symlinked or junction directory: {}",
+            raw_path.display()
+        ));
+    }
+    if path_has_symlink_or_reparse_ancestor(raw_path)? {
+        return Err(anyhow!(
+            "refusing workspace path with symlink or junction ancestor: {}",
             raw_path.display()
         ));
     }
@@ -376,6 +405,12 @@ pub fn validate_new_workspace_path(raw_path: &Path, denied_roots: &[PathBuf]) ->
     if canon.parent().is_none() {
         return Err(anyhow!(
             "refusing to register filesystem root `{}` as a workspace; pick a specific repository directory",
+            clean_display_path(&canon)
+        ));
+    }
+    if path_has_symlink_or_reparse_ancestor(&canon)? {
+        return Err(anyhow!(
+            "refusing canonical workspace path containing symlink or junction component: `{}`",
             clean_display_path(&canon)
         ));
     }
@@ -404,24 +439,12 @@ pub fn validate_new_workspace_path(raw_path: &Path, denied_roots: &[PathBuf]) ->
     }
 
     // Block sensitive credential/config directories anywhere in the path
-    let blocked_segments = [
-        "/.ssh",
-        "/.aws",
-        "/.gnupg",
-        "/.custodian-seal",
-        "/.gemini",
-        "/.kube",
-        "/.docker",
-        "/.spine",
-        "/.config/gcloud",
-    ];
-    for seg in blocked_segments {
-        if key_fwd.ends_with(seg) || key_fwd.contains(&format!("{seg}/")) {
-            return Err(anyhow!(
-                "refusing to register sensitive credential/config directory `{}`",
-                clean_display_path(&canon)
-            ));
-        }
+    // (including /.cargo, /.azure, /appdata, /.config/gh, /.npm)
+    if path_has_blocked_credential_segment(&canon) {
+        return Err(anyhow!(
+            "refusing to register sensitive credential/config directory `{}`",
+            clean_display_path(&canon)
+        ));
     }
 
     // Block OS / system directories
@@ -529,6 +552,59 @@ if ($res -eq [System.Windows.Forms.DialogResult]::OK) {
     }
 }
 
+fn kill_picker_process_tree(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        let pid = child.id();
+        let _ = Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn spawn_bounded_pipe_reader<R: Read + Send + 'static>(
+    mut reader: R,
+    max_bytes: usize,
+) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut captured = Vec::with_capacity(1024);
+        let mut buf = [0u8; 4096];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let rem = max_bytes.saturating_sub(captured.len());
+                    if rem > 0 {
+                        captured.extend_from_slice(&buf[..n.min(rem)]);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&captured).into_owned()
+    })
+}
+
+fn join_reader_bounded(handle: Option<std::thread::JoinHandle<String>>, budget: Duration) -> String {
+    let Some(h) = handle else {
+        return String::new();
+    };
+    let start = Instant::now();
+    while !h.is_finished() && start.elapsed() < budget {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if h.is_finished() {
+        h.join().unwrap_or_default()
+    } else {
+        String::new()
+    }
+}
+
 fn run_picker_cmd(program: &str, args: &[&str], timeout: Duration) -> Result<Option<PathBuf>> {
     let mut child = Command::new(program)
         .args(args)
@@ -538,19 +614,30 @@ fn run_picker_cmd(program: &str, args: &[&str], timeout: Duration) -> Result<Opt
         .spawn()
         .with_context(|| format!("launching native folder picker `{program}`"))?;
 
+    let out_handle = child
+        .stdout
+        .take()
+        .map(|r| spawn_bounded_pipe_reader(r, 16 * 1024));
+    let err_handle = child
+        .stderr
+        .take()
+        .map(|r| spawn_bounded_pipe_reader(r, 16 * 1024));
+
     let start = Instant::now();
     loop {
         if let Some(_status) = child.try_wait()? {
-            let out = child.wait_with_output()?;
-            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let stdout_txt = join_reader_bounded(out_handle, Duration::from_millis(500));
+            let _ = join_reader_bounded(err_handle, Duration::from_millis(200));
+            let text = stdout_txt.trim().to_string();
             if text.is_empty() {
                 return Ok(None);
             }
             return Ok(Some(PathBuf::from(text)));
         }
         if start.elapsed() >= timeout {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_picker_process_tree(&mut child);
+            let _ = join_reader_bounded(out_handle, Duration::from_millis(200));
+            let _ = join_reader_bounded(err_handle, Duration::from_millis(200));
             return Err(anyhow!("native folder picker timed out"));
         }
         std::thread::sleep(Duration::from_millis(80));
@@ -595,5 +682,68 @@ mod tests {
         assert!(reg.remove_workspace(&repo_a).unwrap());
         let (after, _) = reg.resolve_effective(&[], &[], true);
         assert!(after.is_empty());
+    }
+
+    #[test]
+    fn rejects_new_blocked_segments_and_post_registration_junctions() {
+        use verigate_core::walker::canonicalize_within_root;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = WorkspaceRegistry::new(tmp.path().join("workspaces.json"));
+
+        for seg in [".cargo", ".azure", "AppData", ".config/gh", ".npm"] {
+            let p = tmp.path().join(seg);
+            fs::create_dir_all(&p).unwrap();
+            assert!(
+                reg.add_workspace(&p, &[]).is_err(),
+                "expected blocked segment `{seg}` to fail closed"
+            );
+        }
+
+        // Register a legitimate workspace, then swap it for a directory junction / symlink!
+        let legit = tmp.path().join("legit-repo");
+        let outside = tmp.path().join("outside-target");
+        fs::create_dir_all(&legit).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        reg.add_workspace(&legit, &[]).unwrap();
+        assert_eq!(reg.resolve_effective(&[], &[], true).0.len(), 1);
+
+        fs::remove_dir_all(&legit).unwrap();
+        #[cfg(windows)]
+        {
+            let status = Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &legit.display().to_string(),
+                    &outside.display().to_string(),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J must succeed");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, &legit).unwrap();
+        }
+
+        // Post-registration junction MUST be stripped by resolve_effective AND rejected by canonicalize_within_root!
+        let (roots_after, _) = reg.resolve_effective(&[], &[], true);
+        assert!(
+            roots_after.is_empty(),
+            "post-registration junction must fail closed in resolve_effective"
+        );
+        assert!(
+            canonicalize_within_root(&legit, std::slice::from_ref(&legit)).is_err(),
+            "post-registration junction must fail closed in canonicalize_within_root"
+        );
+
+        #[cfg(windows)]
+        let _ = fs::remove_dir(&legit);
+        #[cfg(unix)]
+        let _ = fs::remove_file(&legit);
     }
 }

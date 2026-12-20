@@ -89,12 +89,48 @@ pub fn dsse_pae(payload_type: &str, payload_bytes: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Alias for `dsse_pae` returning exact DSSEv1 PAE byte vector.
+pub fn dsse_pae_bytes(payload_type: &str, payload_bytes: &[u8]) -> Vec<u8> {
+    dsse_pae(payload_type, payload_bytes)
+}
+
+fn gate_decision_snake(d: GateDecision) -> &'static str {
+    match d {
+        GateDecision::AutoApprove => "auto_approve",
+        GateDecision::HumanEvidenceReview => "human_evidence_review",
+        GateDecision::Block => "block",
+    }
+}
+
+fn human_decision_snake(d: HumanReviewDecision) -> &'static str {
+    match d {
+        HumanReviewDecision::Approved => "approved",
+        HumanReviewDecision::Rejected => "rejected",
+    }
+}
+
+fn is_sha256_hex_64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Wraps a `VerificationBundle` in a standard `in-toto` Statement v1 and signs it using
 /// DSSEv1 PAE + Ed25519 (pinned key recommended; ephemeral key only for local debugging).
 pub fn sign_dsse_in_toto(
     bundle: &VerificationBundle,
     signing_key_hex: Option<&str>,
 ) -> Result<DsseEnvelope> {
+    let ephemeral = signing_key_hex.is_none();
+    sign_dsse_in_toto_with_mode(bundle, signing_key_hex, ephemeral)
+}
+
+/// Wraps a `VerificationBundle` in a standard `in-toto` Statement v1 with explicit
+/// `"ephemeral_key"` provenance embedded in the signed predicate.
+pub fn sign_dsse_in_toto_with_mode(
+    bundle: &VerificationBundle,
+    signing_key_hex: Option<&str>,
+    force_ephemeral: bool,
+) -> Result<DsseEnvelope> {
+    let ephemeral = signing_key_hex.is_none() || force_ephemeral;
     let mut digest = BTreeMap::new();
     digest.insert("sha256".to_string(), bundle.target_sha256.clone());
     let statement = InTotoStatement {
@@ -106,7 +142,11 @@ pub fn sign_dsse_in_toto(
         predicate_type: CUSTODIAN_IN_TOTO_PREDICATE_TYPE.to_string(),
         predicate: bundle.clone(),
     };
-    let payload_bytes = serde_json::to_vec(&statement)?;
+    let mut stmt_val = serde_json::to_value(&statement)?;
+    if let Some(pred_obj) = stmt_val.get_mut("predicate").and_then(|v| v.as_object_mut()) {
+        pred_obj.insert("ephemeral_key".to_string(), serde_json::Value::Bool(ephemeral));
+    }
+    let payload_bytes = serde_json::to_vec(&stmt_val)?;
 
     let signing_key = match signing_key_hex {
         Some(hex_str) => {
@@ -155,17 +195,47 @@ pub fn compute_approval_sha256(approval: &HumanApprovalAttestation) -> Result<St
     Ok(hex::encode(hasher.finalize()))
 }
 
+fn verify_cert_before_human_signoff(cert: &SignedVerificationCertificate) -> Result<()> {
+    let computed = compute_bundle_sha256(&cert.bundle)?;
+    if computed != cert.bundle_sha256 {
+        return Err(anyhow!(
+            "TAMPERED_CERTIFICATE: Recomputed bundle SHA-256 ({computed}) does not match recorded bundle_sha256 ({})",
+            sanitize_terminal(&cert.bundle_sha256)
+        ));
+    }
+    let check = verify_certificate(
+        cert,
+        &VerifyPolicy {
+            trusted_public_keys: vec![cert.public_key_hex.clone()],
+            allow_ephemeral_unsafe: cert.ephemeral_key,
+            allow_unpinned_self_signed: false,
+            expected_target_sha256: None,
+            enforce_expiry: true,
+        },
+    );
+    if !check.valid {
+        return Err(anyhow!(
+            "INVALID_CERTIFICATE_SEAL: Refusing human sign-off on unverified or expired certificate ({})",
+            check.reason
+        ));
+    }
+    Ok(())
+}
+
 /// Constructs a human review attestation bound to an existing verification certificate.
 ///
-/// Security invariant: `GateDecision::Block` runs can NEVER be stamped `Approved` (human review
-/// cannot rubber-stamp critical security or surviving sleeper-bug blockers; the code must be fixed
-/// and re-verified).
+/// Security invariants:
+/// - Recomputes `bundle_sha256` and verifies the Ed25519 envelope signature & freshness BEFORE
+///   allowing sign-off (defeats `CRITICAL-CS-01` tampered `BLOCK -> human_evidence_review` bypass).
+/// - `GateDecision::Block` runs can NEVER be stamped `Approved`.
 pub fn build_human_approval(
     cert: &SignedVerificationCertificate,
     reviewer: &str,
     decision: HumanReviewDecision,
     rationale: &str,
 ) -> Result<HumanApprovalAttestation> {
+    verify_cert_before_human_signoff(cert)?;
+
     if cert.bundle.decision == GateDecision::Block && decision == HumanReviewDecision::Approved {
         return Err(anyhow!(
             "BLOCK_CANNOT_BE_APPROVED: Blocked verification runs cannot be human-approved; fix critical findings or surviving poisons and re-verify"
@@ -181,13 +251,18 @@ pub fn build_human_approval(
     }
 
     let clean_rationale = sanitize_terminal(rationale).trim().to_string();
-    if clean_rationale.chars().count() < 4 {
+    if clean_rationale.len() < 4 || clean_rationale.chars().count() < 4 {
         return Err(anyhow!(
             "review rationale must be at least 4 characters explaining the sign-off basis"
         ));
     }
     if clean_rationale.chars().count() > 2000 {
         return Err(anyhow!("review rationale exceeds 2000 character limit"));
+    }
+    if !is_sha256_hex_64(&cert.bundle_sha256) || !is_sha256_hex_64(&cert.bundle.target_sha256) {
+        return Err(anyhow!(
+            "certificate_sha256 and target_sha256 must be valid 64-character hex SHA-256 digests"
+        ));
     }
 
     let now = chrono::Utc::now();
@@ -211,11 +286,60 @@ pub fn build_human_approval(
 }
 
 /// Wraps a `HumanApprovalAttestation` in a standard `in-toto` Statement v1 binding BOTH the
-/// repository `target_sha256` AND the verified `certificate_sha256`, signed with DSSEv1 PAE Ed25519.
+/// repository `target_sha256` AND the cryptographically verified `certificate_sha256`, signed
+/// with DSSEv1 PAE Ed25519.
 pub fn sign_human_approval_dsse(
+    cert: &SignedVerificationCertificate,
     approval: &HumanApprovalAttestation,
     signing_key_hex: Option<&str>,
 ) -> Result<DsseEnvelope> {
+    let ephemeral = signing_key_hex.is_none();
+    sign_human_approval_dsse_with_mode(cert, approval, signing_key_hex, ephemeral)
+}
+
+/// Signs a `HumanApprovalAttestation` DSSE envelope with explicit `"ephemeral_key"` provenance
+/// after re-verifying the bound `SignedVerificationCertificate` (`CRITICAL-CS-01`).
+pub fn sign_human_approval_dsse_with_mode(
+    cert: &SignedVerificationCertificate,
+    approval: &HumanApprovalAttestation,
+    signing_key_hex: Option<&str>,
+    force_ephemeral: bool,
+) -> Result<DsseEnvelope> {
+    verify_cert_before_human_signoff(cert)?;
+
+    if approval.certificate_sha256 != cert.bundle_sha256
+        || approval.certificate_bundle_id != cert.bundle.bundle_id
+        || approval.target_sha256 != cert.bundle.target_sha256
+        || approval.original_decision != cert.bundle.decision
+    {
+        return Err(anyhow!(
+            "APPROVAL_BINDING_MISMATCH: HumanApprovalAttestation fields do not match the verified certificate"
+        ));
+    }
+    if approval.original_decision == GateDecision::Block
+        && approval.decision == HumanReviewDecision::Approved
+    {
+        return Err(anyhow!(
+            "BLOCK_CANNOT_BE_APPROVED: Blocked verification runs cannot be human-approved"
+        ));
+    }
+    if approval.reviewer.trim().is_empty() || approval.reviewer.trim().chars().count() > 128 {
+        return Err(anyhow!("invalid reviewer field in HumanApprovalAttestation"));
+    }
+    if approval.rationale.trim().len() < 4
+        || approval.rationale.trim().chars().count() < 4
+        || approval.rationale.trim().chars().count() > 2000
+    {
+        return Err(anyhow!("invalid rationale length in HumanApprovalAttestation"));
+    }
+    if !is_sha256_hex_64(&approval.certificate_sha256) || !is_sha256_hex_64(&approval.target_sha256)
+    {
+        return Err(anyhow!(
+            "certificate_sha256 and target_sha256 must be 64-character hex SHA-256 digests"
+        ));
+    }
+
+    let ephemeral = signing_key_hex.is_none() || force_ephemeral;
     let mut repo_digest = BTreeMap::new();
     repo_digest.insert("sha256".to_string(), approval.target_sha256.clone());
     if let Some(ref commit) = approval.git_commit_sha {
@@ -239,7 +363,11 @@ pub fn sign_human_approval_dsse(
         predicate_type: CUSTODIAN_HUMAN_APPROVAL_PREDICATE_TYPE.to_string(),
         predicate: approval.clone(),
     };
-    let payload_bytes = serde_json::to_vec(&statement)?;
+    let mut stmt_val = serde_json::to_value(&statement)?;
+    if let Some(pred_obj) = stmt_val.get_mut("predicate").and_then(|v| v.as_object_mut()) {
+        pred_obj.insert("ephemeral_key".to_string(), serde_json::Value::Bool(ephemeral));
+    }
+    let payload_bytes = serde_json::to_vec(&stmt_val)?;
 
     let signing_key = match signing_key_hex {
         Some(hex_str) => {
@@ -289,7 +417,10 @@ pub fn verify_dsse_in_toto(
                 key_trusted: bool,
                 not_expired: bool,
                 expected_sha256: String,
-                recorded_sha256: String| CertificateVerification {
+                recorded_sha256: String,
+                artifact_kind: Option<String>,
+                gate_decision: Option<String>,
+                human_decision: Option<String>| CertificateVerification {
         valid: false,
         digest_matches,
         signature_valid,
@@ -298,6 +429,9 @@ pub fn verify_dsse_in_toto(
         expected_sha256,
         recorded_sha256,
         reason,
+        artifact_kind,
+        gate_decision,
+        human_decision,
     };
 
     if envelope.payload_type != DSSE_IN_TOTO_PAYLOAD_TYPE {
@@ -313,6 +447,9 @@ pub fn verify_dsse_in_toto(
             true,
             String::new(),
             String::new(),
+            None,
+            None,
+            None,
         );
     }
 
@@ -327,6 +464,9 @@ pub fn verify_dsse_in_toto(
                 false,
                 String::new(),
                 String::new(),
+                None,
+                None,
+                None,
             );
         }
     };
@@ -342,18 +482,33 @@ pub fn verify_dsse_in_toto(
                 false,
                 String::new(),
                 String::new(),
+                None,
+                None,
+                None,
             );
         }
     };
+
+    let predicate_ephemeral = raw_stmt
+        .get("predicate")
+        .and_then(|p| p.get("ephemeral_key"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
     let predicate_type = raw_stmt
         .get("predicateType")
         .and_then(|v| v.as_str())
         .unwrap_or("");
 
-    let (expected_sha256, recorded_sha256, not_expired, verified_label) = if predicate_type
-        == CUSTODIAN_IN_TOTO_PREDICATE_TYPE
-    {
+    let (
+        expected_sha256,
+        recorded_sha256,
+        not_expired,
+        verified_label,
+        artifact_kind,
+        gate_decision,
+        human_decision,
+    ) = if predicate_type == CUSTODIAN_IN_TOTO_PREDICATE_TYPE {
         let statement: InTotoStatement = match serde_json::from_value(raw_stmt) {
             Ok(s) => s,
             Err(e) => {
@@ -365,9 +520,14 @@ pub fn verify_dsse_in_toto(
                     false,
                     String::new(),
                     String::new(),
+                    Some("verification_dsse".to_string()),
+                    None,
+                    None,
                 );
             }
         };
+        let kind = Some("verification_dsse".to_string());
+        let g_dec = Some(gate_decision_snake(statement.predicate.decision).to_string());
         let expected_sha256 = compute_bundle_sha256(&statement.predicate).unwrap_or_default();
         let recorded_sha256 = expected_sha256.clone();
 
@@ -384,6 +544,9 @@ pub fn verify_dsse_in_toto(
                 true,
                 expected_sha256,
                 recorded_sha256,
+                kind,
+                g_dec,
+                None,
             );
         }
         if statement.predicate.schema_version != SCHEMA_VERSION {
@@ -399,6 +562,9 @@ pub fn verify_dsse_in_toto(
                 true,
                 expected_sha256,
                 recorded_sha256,
+                kind,
+                g_dec,
+                None,
             );
         }
 
@@ -418,6 +584,9 @@ pub fn verify_dsse_in_toto(
                 true,
                 expected_sha256,
                 recorded_sha256,
+                kind,
+                g_dec,
+                None,
             );
         }
 
@@ -436,6 +605,9 @@ pub fn verify_dsse_in_toto(
                     true,
                     expected_sha256,
                     recorded_sha256,
+                    kind,
+                    g_dec,
+                    None,
                 );
             }
         }
@@ -466,6 +638,9 @@ pub fn verify_dsse_in_toto(
             recorded_sha256,
             not_expired,
             "VERIFIED: Standard in-toto Statement v1 DSSEv1 PAE Ed25519 signature, subject digest, and freshness are cryptographically intact.".to_string(),
+            kind,
+            g_dec,
+            None,
         )
     } else if predicate_type == CUSTODIAN_HUMAN_APPROVAL_PREDICATE_TYPE {
         let statement: InTotoApprovalStatement = match serde_json::from_value(raw_stmt) {
@@ -479,9 +654,15 @@ pub fn verify_dsse_in_toto(
                     false,
                     String::new(),
                     String::new(),
+                    Some("human_approval".to_string()),
+                    None,
+                    None,
                 );
             }
         };
+        let kind = Some("human_approval".to_string());
+        let g_dec = Some(gate_decision_snake(statement.predicate.original_decision).to_string());
+        let h_dec = Some(human_decision_snake(statement.predicate.decision).to_string());
         let expected_sha256 = compute_approval_sha256(&statement.predicate).unwrap_or_default();
         let recorded_sha256 = expected_sha256.clone();
 
@@ -498,6 +679,9 @@ pub fn verify_dsse_in_toto(
                 true,
                 expected_sha256,
                 recorded_sha256,
+                kind,
+                g_dec,
+                h_dec,
             );
         }
         if statement.predicate.schema_version != SCHEMA_VERSION {
@@ -513,6 +697,9 @@ pub fn verify_dsse_in_toto(
                 true,
                 expected_sha256,
                 recorded_sha256,
+                kind,
+                g_dec,
+                h_dec,
             );
         }
         if statement.predicate.original_decision == GateDecision::Block
@@ -526,19 +713,71 @@ pub fn verify_dsse_in_toto(
                 true,
                 expected_sha256,
                 recorded_sha256,
+                kind,
+                g_dec,
+                h_dec,
+            );
+        }
+        if statement.predicate.reviewer.trim().is_empty()
+            || statement.predicate.reviewer.trim().chars().count() > 128
+        {
+            return fail(
+                "INVALID_APPROVAL_REVIEWER: Human approval predicate requires a non-empty reviewer (<= 128 chars)".to_string(),
+                false,
+                false,
+                false,
+                true,
+                expected_sha256,
+                recorded_sha256,
+                kind,
+                g_dec,
+                h_dec,
+            );
+        }
+        if statement.predicate.rationale.trim().len() < 4
+            || statement.predicate.rationale.trim().chars().count() < 4
+            || statement.predicate.rationale.trim().chars().count() > 2000
+        {
+            return fail(
+                "INVALID_APPROVAL_RATIONALE: Human approval rationale must be 4..=2000 non-whitespace characters".to_string(),
+                false,
+                false,
+                false,
+                true,
+                expected_sha256,
+                recorded_sha256,
+                kind,
+                g_dec,
+                h_dec,
+            );
+        }
+        if !is_sha256_hex_64(&statement.predicate.certificate_sha256)
+            || !is_sha256_hex_64(&statement.predicate.target_sha256)
+        {
+            return fail(
+                "INVALID_APPROVAL_DIGEST: Human approval target_sha256 and certificate_sha256 must be 64-character hex SHA-256 digests".to_string(),
+                false,
+                false,
+                false,
+                true,
+                expected_sha256,
+                recorded_sha256,
+                kind,
+                g_dec,
+                h_dec,
             );
         }
 
         let target_bound = statement.subject.iter().any(|s| {
             s.digest
                 .get("sha256")
-                .map(|d| d.eq_ignore_ascii_case(&statement.predicate.target_sha256))
+                .map(|d| is_sha256_hex_64(d) && d.eq_ignore_ascii_case(&statement.predicate.target_sha256))
                 .unwrap_or(false)
         });
         let cert_bound = statement.subject.iter().any(|s| {
             s.digest
                 .get("sha256")
-                .map(|d| d.eq_ignore_ascii_case(&statement.predicate.certificate_sha256))
+                .map(|d| is_sha256_hex_64(d) && d.eq_ignore_ascii_case(&statement.predicate.certificate_sha256))
                 .unwrap_or(false)
         });
         if !target_bound || !cert_bound {
@@ -550,6 +789,9 @@ pub fn verify_dsse_in_toto(
                 true,
                 expected_sha256,
                 recorded_sha256,
+                kind,
+                g_dec,
+                h_dec,
             );
         }
 
@@ -567,6 +809,9 @@ pub fn verify_dsse_in_toto(
                     true,
                     expected_sha256,
                     recorded_sha256,
+                    kind,
+                    g_dec,
+                    h_dec,
                 );
             }
         }
@@ -600,7 +845,7 @@ pub fn verify_dsse_in_toto(
             sanitize_terminal(&statement.predicate.target_name),
             prefix_chars(&statement.predicate.certificate_sha256, 16)
         );
-        (expected_sha256, recorded_sha256, not_expired, label)
+        (expected_sha256, recorded_sha256, not_expired, label, kind, g_dec, h_dec)
     } else {
         return fail(
             format!(
@@ -615,6 +860,9 @@ pub fn verify_dsse_in_toto(
             true,
             String::new(),
             String::new(),
+            None,
+            None,
+            None,
         );
     };
 
@@ -627,6 +875,9 @@ pub fn verify_dsse_in_toto(
             not_expired,
             expected_sha256,
             recorded_sha256,
+            artifact_kind,
+            gate_decision,
+            human_decision,
         );
     }
 
@@ -666,6 +917,9 @@ pub fn verify_dsse_in_toto(
             not_expired,
             expected_sha256,
             recorded_sha256,
+            artifact_kind,
+            gate_decision,
+            human_decision,
         );
     }
 
@@ -724,6 +978,24 @@ pub fn verify_dsse_in_toto(
             not_expired,
             expected_sha256,
             recorded_sha256,
+            artifact_kind,
+            gate_decision,
+            human_decision,
+        );
+    }
+    if predicate_ephemeral && !policy.allow_ephemeral_unsafe {
+        return fail(
+            "UNTRUSTED_EPHEMERAL_KEY: DSSE in-toto statement signed with ephemeral non-pinned key."
+                .to_string(),
+            true,
+            true,
+            false,
+            not_expired,
+            expected_sha256,
+            recorded_sha256,
+            artifact_kind,
+            gate_decision,
+            human_decision,
         );
     }
     if !not_expired {
@@ -736,6 +1008,9 @@ pub fn verify_dsse_in_toto(
             false,
             expected_sha256,
             recorded_sha256,
+            artifact_kind,
+            gate_decision,
+            human_decision,
         );
     }
 
@@ -748,6 +1023,9 @@ pub fn verify_dsse_in_toto(
         expected_sha256,
         recorded_sha256,
         reason: verified_label,
+        artifact_kind,
+        gate_decision,
+        human_decision,
     }
 }
 
@@ -810,6 +1088,12 @@ pub struct CertificateVerification {
     pub expected_sha256: String,
     pub recorded_sha256: String,
     pub reason: String,
+    #[serde(default)]
+    pub artifact_kind: Option<String>,
+    #[serde(default)]
+    pub gate_decision: Option<String>,
+    #[serde(default)]
+    pub human_decision: Option<String>,
 }
 
 pub fn generate_keypair_hex() -> (Zeroizing<String>, String) {
@@ -932,6 +1216,8 @@ pub fn verify_certificate(
     cert: &SignedVerificationCertificate,
     policy: &VerifyPolicy,
 ) -> CertificateVerification {
+    let artifact_kind = Some("verification_certificate".to_string());
+    let gate_decision = Some(gate_decision_snake(cert.bundle.decision).to_string());
     let fail = |reason: String,
                 digest_matches: bool,
                 signature_valid: bool,
@@ -946,6 +1232,9 @@ pub fn verify_certificate(
         expected_sha256,
         recorded_sha256: cert.bundle_sha256.clone(),
         reason,
+        artifact_kind: artifact_kind.clone(),
+        gate_decision: gate_decision.clone(),
+        human_decision: None,
     };
 
     let expected_sha256 = match compute_bundle_sha256(&cert.bundle) {
@@ -1156,6 +1445,9 @@ pub fn verify_certificate(
         expected_sha256,
         recorded_sha256: cert.bundle_sha256.clone(),
         reason: "VERIFIED: Pinned Ed25519 signature, bundle SHA-256 digest, and freshness are cryptographically intact.".to_string(),
+        artifact_kind,
+        gate_decision,
+        human_decision: None,
     }
 }
 
@@ -1497,7 +1789,8 @@ mod tests {
             timestamp_utc: now.to_rfc3339(),
             expires_at_utc: (now + chrono::Duration::hours(24)).to_rfc3339(),
             target_name: "sample".to_string(),
-            target_sha256: "abc123".to_string(),
+            target_sha256: "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+                .to_string(),
             git_commit_sha: None,
             risk_tier: RiskTier::Tier3SecurityStateful,
             risk_reasons: vec!["authz".to_string()],
@@ -1624,19 +1917,164 @@ mod tests {
             "Verified Tier 3 authz changes and 100% obligation coverage.",
         )
         .unwrap();
-        let dsse = sign_human_approval_dsse(&approval, Some(&ci_priv)).unwrap();
+        let dsse = sign_human_approval_dsse(&review_cert, &approval, Some(&ci_priv)).unwrap();
         let dsse_json = serde_json::to_string(&dsse).unwrap();
 
         let verified = verify_any_certificate_json(&dsse_json, &policy).unwrap();
         assert!(verified.valid, "expected valid approval: {}", verified.reason);
+        assert_eq!(verified.artifact_kind.as_deref(), Some("human_approval"));
+        assert_eq!(
+            verified.gate_decision.as_deref(),
+            Some("human_evidence_review")
+        );
+        assert_eq!(verified.human_decision.as_deref(), Some("approved"));
         assert!(verified.reason.contains("VERIFIED HUMAN REVIEW (APPROVED)"));
         assert!(verified.reason.contains("alice@security"));
 
         // 3. Replaying approval against a different repo digest MUST fail
         let mut strict_target = policy.clone();
-        strict_target.expected_target_sha256 = Some("deadbeef".to_string());
+        strict_target.expected_target_sha256 =
+            Some("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".to_string());
         let mismatch = verify_any_certificate_json(&dsse_json, &strict_target).unwrap();
         assert!(!mismatch.valid);
         assert!(mismatch.reason.contains("TARGET_MISMATCH"));
+
+        // 4. CRITICAL-CS-01 regression: 1-field-tampered BLOCK -> human_evidence_review cert
+        // MUST be rejected by BOTH build_human_approval AND sign_human_approval_dsse!
+        let mut tampered_block_cert = sign_certificate(sample_bundle(), Some(&ci_priv)).unwrap();
+        tampered_block_cert.bundle.decision = GateDecision::HumanEvidenceReview;
+        assert!(
+            build_human_approval(
+                &tampered_block_cert,
+                "alice@security",
+                HumanReviewDecision::Approved,
+                "Attempting to approve a tampered BLOCK cert",
+            )
+            .is_err(),
+            "build_human_approval must reject 1-field-tampered BLOCK -> human_evidence_review cert"
+        );
+        let mut forged_att = approval.clone();
+        forged_att.certificate_bundle_id = tampered_block_cert.bundle.bundle_id.clone();
+        forged_att.certificate_sha256 = tampered_block_cert.bundle_sha256.clone();
+        assert!(
+            sign_human_approval_dsse(&tampered_block_cert, &forged_att, Some(&ci_priv)).is_err(),
+            "sign_human_approval_dsse must reject 1-field-tampered BLOCK -> human_evidence_review cert"
+        );
+
+        // Even if the attacker recomputes bundle_sha256 to match the mutated decision, signature verification MUST reject!
+        let mut recomputed_tamper = tampered_block_cert.clone();
+        recomputed_tamper.bundle_sha256 = compute_bundle_sha256(&recomputed_tamper.bundle).unwrap();
+        assert!(
+            build_human_approval(
+                &recomputed_tamper,
+                "alice@security",
+                HumanReviewDecision::Approved,
+                "Recomputed sha256 without private key",
+            )
+            .is_err(),
+            "build_human_approval must reject recomputed-sha256 tampered cert whose Ed25519 signature is invalid"
+        );
+        let mut forged_att2 = approval.clone();
+        forged_att2.certificate_bundle_id = recomputed_tamper.bundle.bundle_id.clone();
+        forged_att2.certificate_sha256 = recomputed_tamper.bundle_sha256.clone();
+        assert!(
+            sign_human_approval_dsse(&recomputed_tamper, &forged_att2, Some(&ci_priv)).is_err(),
+            "sign_human_approval_dsse must reject recomputed-sha256 tampered cert whose Ed25519 signature is invalid"
+        );
+
+        // 5. HIGH-CS-03: Ephemeral DSSE predicate MUST be rejected when !policy.allow_ephemeral_unsafe
+        let eph_dsse = sign_dsse_in_toto(&sample_bundle(), None).unwrap();
+        let eph_pub = eph_dsse.signatures[0]
+            .keyid
+            .strip_prefix("ed25519:")
+            .unwrap()
+            .to_string();
+        let strict_eph_policy = VerifyPolicy::strict_pinned(vec![eph_pub.clone()]);
+        let eph_verify = verify_dsse_in_toto(&eph_dsse, &strict_eph_policy);
+        assert!(!eph_verify.valid, "ephemeral DSSE must fail strict policy");
+        assert!(eph_verify.reason.contains("UNTRUSTED_EPHEMERAL_KEY"));
+
+        let mut dev_eph_policy = VerifyPolicy::strict_pinned(vec![eph_pub]);
+        dev_eph_policy.allow_ephemeral_unsafe = true;
+        assert!(verify_dsse_in_toto(&eph_dsse, &dev_eph_policy).valid);
+    }
+
+    mod proptests {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(96))]
+
+            #[test]
+            fn prop_dsse_pae_bytes_is_collision_free_and_length_prefixed(
+                t1 in "[a-zA-Z0-9.+/-]{1,48}",
+                t2 in "[a-zA-Z0-9.+/-]{1,48}",
+                b1 in prop::collection::vec(any::<u8>(), 0..128),
+                b2 in prop::collection::vec(any::<u8>(), 0..128),
+            ) {
+                let pae1 = dsse_pae_bytes(&t1, &b1);
+                let expected_prefix = format!("DSSEv1 {} {} {} ", t1.len(), t1, b1.len());
+                prop_assert!(pae1.starts_with(expected_prefix.as_bytes()));
+                prop_assert_eq!(pae1.len(), expected_prefix.len() + b1.len());
+
+                let pae2 = dsse_pae_bytes(&t2, &b2);
+                if (t1.as_str(), b1.as_slice()) != (t2.as_str(), b2.as_slice()) {
+                    prop_assert_ne!(pae1, pae2);
+                } else {
+                    prop_assert_eq!(pae1, pae2);
+                }
+            }
+
+            #[test]
+            fn prop_human_approval_rejects_any_tampered_certificate(
+                tampered_score in 0u32..=100u32,
+                extra_suffix in "[a-zA-Z0-9_-]{1,16}",
+                recompute_hash in any::<bool>(),
+            ) {
+                let (ci_priv, _ci_pub) = generate_keypair_hex();
+                let mut bundle = sample_bundle();
+                bundle.decision = GateDecision::Block;
+                bundle.trust_score = 15;
+                let orig_cert = sign_certificate(bundle, Some(&ci_priv)).unwrap();
+
+                let mut review_bundle = sample_bundle();
+                review_bundle.decision = GateDecision::HumanEvidenceReview;
+                review_bundle.trust_score = 95;
+                let valid_review_cert = sign_certificate(review_bundle, Some(&ci_priv)).unwrap();
+                let valid_att = build_human_approval(
+                    &valid_review_cert,
+                    "reviewer@sec",
+                    HumanReviewDecision::Approved,
+                    "Verified all obligations cleanly",
+                ).unwrap();
+
+                let mut tampered = orig_cert;
+                tampered.bundle.decision = GateDecision::HumanEvidenceReview;
+                tampered.bundle.trust_score = tampered_score;
+                tampered.bundle.target_name.push_str(&extra_suffix);
+                if recompute_hash {
+                    tampered.bundle_sha256 = compute_bundle_sha256(&tampered.bundle).unwrap();
+                }
+
+                prop_assert!(
+                    build_human_approval(
+                        &tampered,
+                        "reviewer@sec",
+                        HumanReviewDecision::Approved,
+                        "Attempting tamper bypass",
+                    ).is_err()
+                );
+
+                let mut forged_att = valid_att;
+                forged_att.certificate_bundle_id = tampered.bundle.bundle_id.clone();
+                forged_att.certificate_sha256 = tampered.bundle_sha256.clone();
+                forged_att.target_sha256 = tampered.bundle.target_sha256.clone();
+                forged_att.original_decision = tampered.bundle.decision;
+                prop_assert!(
+                    sign_human_approval_dsse(&tampered, &forged_att, Some(&ci_priv)).is_err()
+                );
+            }
+        }
     }
 }

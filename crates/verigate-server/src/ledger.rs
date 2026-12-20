@@ -7,19 +7,81 @@ use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use verigate_core::{
     DsseEnvelope, GateDecision, HumanApprovalAttestation, SignedVerificationCertificate,
 };
 
 const MAX_LEDGER_LINES_RETURNED: usize = 100;
-const MAX_LEDGER_LINE_BYTES: usize = 512 * 1024;
+const MAX_LEDGER_LINE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_LEDGER_STORED_ENTRIES: usize = 250;
-const MAX_LEDGER_FILE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_LEDGER_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_APPROVALS_STORED_ENTRIES: usize = 250;
-const MAX_APPROVALS_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_APPROVALS_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Reads a single JSONL line with a strict `max_bytes` allocation cap (eliminates unbounded
+/// `BufRead::lines()` OOM). Returns:
+/// - `Ok(None)` at EOF
+/// - `Ok(Some(Some(line)))` for a valid line within `max_bytes`
+/// - `Ok(Some(None))` when a line exceeded `max_bytes` (draining its remainder up to `\n` or EOF)
+fn read_bounded_jsonl_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<Option<String>>> {
+    let mut buf = Vec::new();
+    let mut limited = reader.by_ref().take((max_bytes + 1) as u64);
+    let n = limited.read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        if buf.last() != Some(&b'\n') {
+            loop {
+                let chunk = reader.fill_buf()?;
+                if chunk.is_empty() {
+                    break;
+                }
+                if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+                    reader.consume(pos + 1);
+                    break;
+                }
+                let len = chunk.len();
+                reader.consume(len);
+            }
+        }
+        return Ok(Some(None));
+    }
+    while matches!(buf.last(), Some(b'\n' | b'\r')) {
+        buf.pop();
+    }
+    match String::from_utf8(buf) {
+        Ok(s) => Ok(Some(Some(s))),
+        Err(_) => Ok(Some(None)),
+    }
+}
+
+fn persist_jsonl_with_retry(mut tmp: tempfile::NamedTempFile, target_path: &Path) -> Result<()> {
+    let delays_ms = [10u64, 25, 50, 100, 200];
+    for (attempt, &delay_ms) in delays_ms.iter().enumerate() {
+        match tmp.persist(target_path) {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                if attempt + 1 == delays_ms.len() {
+                    return Err(anyhow!(
+                        "atomic jsonl rotation failed after retries: {}",
+                        e.error
+                    ));
+                }
+                tmp = e.file;
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DogfoodRepoSummary {
@@ -168,12 +230,18 @@ impl RunLedger {
 
     fn rotate_jsonl_locked(target_path: &Path, max_entries: usize) -> Result<()> {
         let file = fs::File::open(target_path)?;
-        let reader = BufReader::new(file);
-        let mut lines: Vec<String> = reader
-            .lines()
-            .map_while(Result::ok)
-            .filter(|l| !l.trim().is_empty() && l.len() <= MAX_LEDGER_LINE_BYTES)
-            .collect();
+        let mut reader = BufReader::new(file);
+        let mut lines: Vec<String> = Vec::new();
+        while let Ok(Some(maybe_line)) = read_bounded_jsonl_line(&mut reader, MAX_LEDGER_LINE_BYTES)
+        {
+            if let Some(l) = maybe_line {
+                if !l.trim().is_empty() {
+                    lines.push(l);
+                }
+            }
+        }
+        // Close read handle BEFORE `tmp.persist(target_path)` on Windows (avoids OS Error 5 sharing violation!)
+        drop(reader);
         if lines.len() > max_entries {
             let keep_from = lines.len() - max_entries;
             lines = lines.split_off(keep_from);
@@ -191,8 +259,7 @@ impl RunLedger {
             writeln!(tmp, "{l}")?;
         }
         tmp.as_file().flush()?;
-        tmp.persist(target_path)
-            .map_err(|e| anyhow!("atomic jsonl rotation failed: {}", e.error))?;
+        persist_jsonl_with_retry(tmp, target_path)?;
         Ok(())
     }
 
@@ -201,10 +268,14 @@ impl RunLedger {
         let Ok(file) = fs::File::open(self.approvals_path()) else {
             return Vec::new();
         };
-        let reader = BufReader::new(file);
+        let mut reader = BufReader::new(file);
         let mut out = Vec::new();
-        for line in reader.lines().map_while(Result::ok) {
-            if line.len() > MAX_LEDGER_LINE_BYTES || line.trim().is_empty() {
+        while let Ok(Some(maybe_line)) = read_bounded_jsonl_line(&mut reader, MAX_LEDGER_LINE_BYTES)
+        {
+            let Some(line) = maybe_line else {
+                continue;
+            };
+            if line.trim().is_empty() {
                 continue;
             }
             if let Ok(parsed) = serde_json::from_str::<ApprovalRecord>(&line) {
@@ -221,10 +292,14 @@ impl RunLedger {
         let Ok(file) = fs::File::open(self.approvals_path()) else {
             return HashMap::new();
         };
-        let reader = BufReader::new(file);
+        let mut reader = BufReader::new(file);
         let mut map = HashMap::new();
-        for line in reader.lines().map_while(Result::ok) {
-            if line.len() > MAX_LEDGER_LINE_BYTES || line.trim().is_empty() {
+        while let Ok(Some(maybe_line)) = read_bounded_jsonl_line(&mut reader, MAX_LEDGER_LINE_BYTES)
+        {
+            let Some(line) = maybe_line else {
+                continue;
+            };
+            if line.trim().is_empty() {
                 continue;
             }
             if let Ok(parsed) = serde_json::from_str::<ApprovalRecord>(&line) {
@@ -244,10 +319,14 @@ impl RunLedger {
             return None;
         }
         let file = fs::File::open(&self.path).ok()?;
-        let reader = BufReader::new(file);
+        let mut reader = BufReader::new(file);
         let mut found = None;
-        for line in reader.lines().map_while(Result::ok) {
-            if line.len() > MAX_LEDGER_LINE_BYTES || line.trim().is_empty() {
+        while let Ok(Some(maybe_line)) = read_bounded_jsonl_line(&mut reader, MAX_LEDGER_LINE_BYTES)
+        {
+            let Some(line) = maybe_line else {
+                continue;
+            };
+            if line.trim().is_empty() {
                 continue;
             }
             if let Ok(entry) = serde_json::from_str::<LedgerEntry>(&line) {
@@ -315,10 +394,14 @@ impl RunLedger {
         let Ok(file) = fs::File::open(&self.path) else {
             return Vec::new();
         };
-        let reader = BufReader::new(file);
+        let mut reader = BufReader::new(file);
         let mut entries = Vec::new();
-        for line in reader.lines().map_while(Result::ok) {
-            if line.len() > MAX_LEDGER_LINE_BYTES || line.trim().is_empty() {
+        while let Ok(Some(maybe_line)) = read_bounded_jsonl_line(&mut reader, MAX_LEDGER_LINE_BYTES)
+        {
+            let Some(line) = maybe_line else {
+                continue;
+            };
+            if line.trim().is_empty() {
                 continue;
             }
             if let Ok(parsed) = serde_json::from_str::<LedgerEntry>(&line) {
@@ -336,14 +419,18 @@ impl RunLedger {
         let Ok(file) = fs::File::open(&self.path) else {
             return metrics;
         };
-        let reader = BufReader::new(file);
+        let mut reader = BufReader::new(file);
         let mut pinned_runs = 0usize;
         let mut autopoison_runs = 0usize;
         let mut strong_sandbox_runs = 0usize;
         let mut per_repo: BTreeMap<String, DogfoodRepoSummary> = BTreeMap::new();
 
-        for line in reader.lines().map_while(Result::ok) {
-            if line.len() > MAX_LEDGER_LINE_BYTES || line.trim().is_empty() {
+        while let Ok(Some(maybe_line)) = read_bounded_jsonl_line(&mut reader, MAX_LEDGER_LINE_BYTES)
+        {
+            let Some(line) = maybe_line else {
+                continue;
+            };
+            if line.trim().is_empty() {
                 continue;
             }
             let Ok(entry) = serde_json::from_str::<LedgerEntry>(&line) else {
@@ -576,5 +663,26 @@ mod tests {
         assert_eq!(kept.len(), 4);
         assert_eq!(kept[0], "{\"idx\":6}");
         assert_eq!(kept[3], "{\"idx\":9}");
+    }
+
+    #[test]
+    fn bounded_jsonl_reader_drains_oversized_lines_without_corrupting_next_entry() {
+        let payload = format!(
+            "{{\"ok\":1}}\n{}\n{{\"ok\":2}}\r\n",
+            "A".repeat(1024)
+        );
+        let mut cursor = std::io::Cursor::new(payload.into_bytes());
+        assert_eq!(
+            read_bounded_jsonl_line(&mut cursor, 128).unwrap(),
+            Some(Some("{\"ok\":1}".to_string()))
+        );
+        // Oversized line (> 128 bytes) returns Some(None) and drains cleanly up to '\n'
+        assert_eq!(read_bounded_jsonl_line(&mut cursor, 128).unwrap(), Some(None));
+        // Subsequent valid line is read intact without tail-byte corruption
+        assert_eq!(
+            read_bounded_jsonl_line(&mut cursor, 128).unwrap(),
+            Some(Some("{\"ok\":2}".to_string()))
+        );
+        assert_eq!(read_bounded_jsonl_line(&mut cursor, 128).unwrap(), None);
     }
 }

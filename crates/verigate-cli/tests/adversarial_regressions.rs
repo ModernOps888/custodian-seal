@@ -558,3 +558,94 @@ class TestPayout(unittest.TestCase):
         .iter()
         .any(|f| f.rule_id == "VG-FIN-NAN-BYPASS"));
 }
+
+#[test]
+fn v03_remediation_tampered_signoff_py312_fstring_js_if_regex_and_go_static() {
+    use verigate_core::{
+        build_human_approval, compute_bundle_sha256, sign_human_approval_dsse, HumanReviewDecision,
+    };
+
+    // 1. Go static security + Python 3.12 nested f-string + JS `if (...) /re/` lexer evasion defeated
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("evasion.py"),
+        "def run(d, x):\n    msg = f\"nested={d['{']}\"\n    return eval(x)\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("evasion.js"),
+        "export function check(a, s, x) {\n    if (a) /\\/\\*not_a_comment/.test(s);\n    return eval(x);\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("insecure.go"),
+        "package main\nimport (\"crypto/tls\"; \"os/exec\")\nfunc bad(c string) {\n    _ = exec.Command(\"bash\", \"-c\", c)\n    _ = &tls.Config{InsecureSkipVerify: true}\n}\n",
+    )
+    .unwrap();
+
+    let (priv_k, _) = generate_keypair_hex();
+    let (cert, _) = run_verification_pipeline(
+        dir.path(),
+        &VerifyOptions {
+            skip_autopoison: true,
+            signing_key_hex: Some(priv_k.clone()),
+            ..VerifyOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(cert.bundle.decision, GateDecision::Block);
+    assert!(cert
+        .bundle
+        .findings
+        .iter()
+        .any(|f| f.file == "evasion.py" && f.rule_id == "VG-SEC-002"));
+    assert!(cert
+        .bundle
+        .findings
+        .iter()
+        .any(|f| f.file == "evasion.js" && f.rule_id == "VG-SEC-002"));
+    assert!(cert
+        .bundle
+        .findings
+        .iter()
+        .any(|f| f.file == "insecure.go" && f.rule_id == "VG-SEC-002"));
+    assert!(cert
+        .bundle
+        .findings
+        .iter()
+        .any(|f| f.file == "insecure.go" && f.rule_id == "VG-SEC-004"));
+
+    // 2. CRITICAL-CS-01: Tampering BLOCK -> HumanEvidenceReview (even with recomputed bundle_sha256)
+    // MUST be rejected by both build_human_approval and sign_human_approval_dsse!
+    let mut tampered = cert.clone();
+    tampered.bundle.decision = GateDecision::HumanEvidenceReview;
+    assert!(build_human_approval(
+        &tampered,
+        "sec-lead",
+        HumanReviewDecision::Approved,
+        "Attempting to approve tampered BLOCK cert"
+    )
+    .is_err());
+
+    let mut tampered_rehashed = tampered.clone();
+    tampered_rehashed.bundle_sha256 = compute_bundle_sha256(&tampered_rehashed.bundle).unwrap();
+    assert!(build_human_approval(
+        &tampered_rehashed,
+        "sec-lead",
+        HumanReviewDecision::Approved,
+        "Attempting to approve rehashed tampered cert"
+    )
+    .is_err());
+
+    // Build a legitimate Rejected attestation on the untampered BLOCK cert, then prove
+    // sign_human_approval_dsse rejects signing when paired with the tampered cert!
+    let legit_reject = build_human_approval(
+        &cert,
+        "sec-lead",
+        HumanReviewDecision::Rejected,
+        "Confirmed RCE and TLS findings; rejected.",
+    )
+    .unwrap();
+    assert!(sign_human_approval_dsse(&cert, &legit_reject, Some(&priv_k)).is_ok());
+    assert!(sign_human_approval_dsse(&tampered, &legit_reject, Some(&priv_k)).is_err());
+}

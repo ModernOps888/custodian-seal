@@ -180,6 +180,8 @@ pub fn autodetect_test_command(repo_root: &Path) -> Option<Vec<String>> {
                 "-m".into(),
                 "pytest".into(),
                 "-q".into(),
+                "-p".into(),
+                "no:cacheprovider".into(),
                 "--override-ini=addopts=".into(),
             ];
             // Only pass `--noconftest` when the repo has no legitimate sealed `conftest.py` (Critic #4)

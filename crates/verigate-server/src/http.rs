@@ -22,22 +22,25 @@ use crate::workspaces::{
 };
 use anyhow::{anyhow, Result};
 use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::io::Read;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use verigate_core::walker::canonicalize_within_root;
 use verigate_core::{
     build_human_approval, generate_keypair_hex, render_markdown_evidence_packet, render_sarif,
-    sanitize_pr_metadata, sanitize_terminal, sign_dsse_in_toto, sign_human_approval_dsse,
-    verify_any_certificate_json, HumanReviewDecision, VerifyPolicy, PRODUCT_NAME, TOOL_VERSION,
+    sanitize_pr_metadata, sanitize_terminal, sign_dsse_in_toto_with_mode,
+    sign_human_approval_dsse_with_mode, verify_any_certificate_json, HumanReviewDecision,
+    VerifyPolicy, PRODUCT_NAME, TOOL_VERSION,
 };
 use verigate_sandbox::SandboxBackend;
 use zeroize::Zeroizing;
@@ -45,6 +48,10 @@ use zeroize::Zeroizing;
 const INDEX_HTML: &str = include_str!("ui/index.html");
 const STYLES_CSS: &str = include_str!("ui/styles.css");
 const APP_JS: &str = include_str!("ui/app.js");
+const GIT_COMMIT: &str = match option_env!("CUSTODIAN_GIT_COMMIT") {
+    Some(v) => v,
+    None => "unknown",
+};
 
 #[derive(Clone)]
 pub struct CockpitConfig {
@@ -60,9 +67,11 @@ pub struct CockpitConfig {
 }
 
 struct AppState {
+    configured_host: String,
     port: u16,
     allow_remote_unsafe: bool,
     csrf_token: String,
+    binary_sha256: String,
     cli_workspace_roots: Vec<PathBuf>,
     denied_roots: Vec<PathBuf>,
     workspace_registry: WorkspaceRegistry,
@@ -73,6 +82,26 @@ struct AppState {
     ephemeral_session_key: bool,
     sandbox_backend: SandboxBackend,
     exec_semaphore: Arc<Semaphore>,
+    browse_mutex: Arc<AsyncMutex<()>>,
+}
+
+fn compute_current_exe_sha256() -> String {
+    let Ok(exe_path) = std::env::current_exe() else {
+        return "unavailable".to_string();
+    };
+    let Ok(mut file) = std::fs::File::open(exe_path) else {
+        return "unavailable".to_string();
+    };
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(_) => return "unavailable".to_string(),
+        }
+    }
+    hex::encode(hasher.finalize())
 }
 
 impl AppState {
@@ -130,12 +159,58 @@ async fn security_headers_middleware(req: axum::extract::Request, next: Next) ->
 
 fn is_allowed_loopback_host(host: &str, port: u16) -> bool {
     let lower = host.trim().to_ascii_lowercase();
-    lower == format!("127.0.0.1:{port}")
+    if lower == format!("127.0.0.1:{port}")
         || lower == format!("localhost:{port}")
         || lower == format!("[::1]:{port}")
+    {
+        return true;
+    }
+    if port == 80 && matches!(lower.as_str(), "127.0.0.1" | "localhost" | "[::1]") {
+        return true;
+    }
+    false
 }
 
-/// Blocks DNS-rebinding attacks against the localhost Cockpit (HIGH-01).
+fn normalize_bind_host(host: &str) -> String {
+    host.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase()
+}
+
+fn is_wildcard_bind_host(host: &str) -> bool {
+    matches!(
+        normalize_bind_host(host).as_str(),
+        "" | "0.0.0.0" | "::" | "0:0:0:0:0:0:0:0"
+    )
+}
+
+fn is_allowed_configured_host(host_header: &str, configured_host: &str, port: u16) -> bool {
+    let lower = host_header.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    let cfg_norm = normalize_bind_host(configured_host);
+    if matches!(cfg_norm.as_str(), "127.0.0.1" | "localhost" | "::1")
+        && is_allowed_loopback_host(&lower, port)
+    {
+        return true;
+    }
+    let bracketed = if cfg_norm.contains(':') {
+        format!("[{cfg_norm}]")
+    } else {
+        cfg_norm.clone()
+    };
+    if lower == format!("{bracketed}:{port}") {
+        return true;
+    }
+    if port == 80 && lower == bracketed {
+        return true;
+    }
+    false
+}
+
+/// Blocks DNS-rebinding attacks against the Cockpit (HIGH-01 & HIGH-CS-04).
 async fn host_guard_middleware(
     State(state): State<Arc<AppState>>,
     req: axum::extract::Request,
@@ -157,6 +232,39 @@ async fn host_guard_middleware(
             )
                 .into_response();
         }
+    } else if !is_wildcard_bind_host(&state.configured_host) {
+        let valid_host = req
+            .headers()
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .map(|h| is_allowed_configured_host(h, &state.configured_host, state.port))
+            .unwrap_or(false);
+        if !valid_host {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "error": "Invalid Host header (must match configured bind host)"
+                })),
+            )
+                .into_response();
+        }
+    }
+    next.run(req).await
+}
+
+/// Enforces CSRF + Same-Origin checks on all mutating `/api/*` routes BEFORE JSON body extraction.
+async fn csrf_guard_middleware(
+    State(state): State<Arc<AppState>>,
+    req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    if req.method() != Method::GET
+        && req.method() != Method::HEAD
+        && req.uri().path().starts_with("/api/")
+    {
+        if let Err((code, msg)) = verify_same_origin(req.headers(), &state) {
+            return (code, Json(serde_json::json!({ "error": msg }))).into_response();
+        }
     }
     next.run(req).await
 }
@@ -172,7 +280,38 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Fail-closed CSRF + Same-Origin guard for all mutating POST routes (HIGH-01).
+fn is_allowed_origin(origin_raw: &str, state: &AppState) -> bool {
+    let lower = origin_raw.trim().to_ascii_lowercase();
+    if !state.allow_remote_unsafe {
+        if lower == format!("http://127.0.0.1:{}", state.port)
+            || lower == format!("http://localhost:{}", state.port)
+            || lower == format!("http://[::1]:{}", state.port)
+        {
+            return true;
+        }
+        if state.port == 80
+            && matches!(
+                lower.as_str(),
+                "http://127.0.0.1" | "http://localhost" | "http://[::1]"
+            )
+        {
+            return true;
+        }
+        return false;
+    }
+    if is_wildcard_bind_host(&state.configured_host) {
+        return lower.starts_with("http://") || lower.starts_with("https://");
+    }
+    let Some(host_part) = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    is_allowed_configured_host(host_part, &state.configured_host, state.port)
+}
+
+/// Fail-closed CSRF + Same-Origin guard for all mutating POST routes (HIGH-01 & HIGH-CS-04).
 fn verify_same_origin(headers: &HeaderMap, state: &AppState) -> Result<(), (StatusCode, String)> {
     // 1. Reject cross-site Fetch Metadata
     if let Some(sfs_val) = headers.get("sec-fetch-site") {
@@ -182,7 +321,8 @@ fn verify_same_origin(headers: &HeaderMap, state: &AppState) -> Result<(), (Stat
                 "invalid Sec-Fetch-Site header".into(),
             ));
         };
-        if sfs != "same-origin" && sfs != "none" {
+        let sfs_lower = sfs.trim().to_ascii_lowercase();
+        if sfs_lower != "same-origin" && sfs_lower != "none" {
             return Err((
                 StatusCode::FORBIDDEN,
                 "cross-site request blocked by Sec-Fetch-Site policy".into(),
@@ -190,25 +330,20 @@ fn verify_same_origin(headers: &HeaderMap, state: &AppState) -> Result<(), (Stat
         }
     }
 
-    // 2. Reject invalid or non-loopback Origin header (fail-closed on non-ASCII)
+    // 2. Reject invalid or mismatched Origin header (lowercased scheme/host, fail-closed on non-ASCII)
     if let Some(origin_val) = headers.get(header::ORIGIN) {
         let Ok(origin) = origin_val.to_str() else {
             return Err((StatusCode::FORBIDDEN, "invalid Origin header".into()));
         };
-        if !state.allow_remote_unsafe {
-            let ok = origin == format!("http://127.0.0.1:{}", state.port)
-                || origin == format!("http://localhost:{}", state.port)
-                || origin == format!("http://[::1]:{}", state.port);
-            if !ok {
-                return Err((
-                    StatusCode::FORBIDDEN,
-                    "cross-origin request rejected".into(),
-                ));
-            }
+        if !is_allowed_origin(origin, state) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "cross-origin request rejected".into(),
+            ));
         }
     }
 
-    // 3. Require matching per-session X-Custodian-Token (blocks no-Origin form/fetch CSRF)
+    // 3. Always require matching per-session X-Custodian-Token (even under --allow-remote-unsafe)
     let token = headers
         .get("x-custodian-token")
         .and_then(|v| v.to_str().ok())
@@ -248,6 +383,8 @@ async fn serve_js() -> impl IntoResponse {
 struct HealthResponse {
     product: &'static str,
     version: &'static str,
+    git_commit: &'static str,
+    binary_sha256: String,
     sandbox_backend: &'static str,
     isolation_grade: &'static str,
     pinned_public_key_hex: String,
@@ -263,10 +400,16 @@ struct HealthResponse {
 }
 
 async fn api_health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
-    let (roots, workspaces) = state.effective_workspaces();
+    let st_clone = state.clone();
+    let (roots, workspaces) =
+        tokio::task::spawn_blocking(move || st_clone.effective_workspaces())
+            .await
+            .unwrap_or_default();
     Json(HealthResponse {
         product: PRODUCT_NAME,
         version: TOOL_VERSION,
+        git_commit: GIT_COMMIT,
+        binary_sha256: state.binary_sha256.clone(),
         sandbox_backend: state.sandbox_backend.as_str(),
         isolation_grade: state.sandbox_backend.isolation_grade(),
         pinned_public_key_hex: state.public_key_hex.clone(),
@@ -293,7 +436,10 @@ async fn api_runs(State(state): State<Arc<AppState>>) -> impl IntoResponse {
 }
 
 async fn api_workspaces_list(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let (_, workspaces) = state.effective_workspaces();
+    let st_clone = state.clone();
+    let (_, workspaces) = tokio::task::spawn_blocking(move || st_clone.effective_workspaces())
+        .await
+        .unwrap_or_default();
     Json(serde_json::json!({
         "workspaces": workspaces,
         "locked": state.lock_workspaces,
@@ -323,13 +469,18 @@ async fn api_workspaces_add(
         )
             .into_response();
     }
-    let reg = state.workspace_registry.clone();
-    let denied = state.denied_roots.clone();
+    let st_clone = state.clone();
     let raw_path = PathBuf::from(req.path.trim());
-    let res = tokio::task::spawn_blocking(move || reg.add_workspace(&raw_path, &denied)).await;
+    let res = tokio::task::spawn_blocking(move || {
+        let entry = st_clone
+            .workspace_registry
+            .add_workspace(&raw_path, &st_clone.denied_roots)?;
+        let (_, workspaces) = st_clone.effective_workspaces();
+        Ok::<_, anyhow::Error>((entry, workspaces))
+    })
+    .await;
     match res {
-        Ok(Ok(entry)) => {
-            let (_, workspaces) = state.effective_workspaces();
+        Ok(Ok((entry, workspaces))) => {
             Json(serde_json::json!({ "added": entry, "workspaces": workspaces })).into_response()
         }
         Ok(Err(e)) => (
@@ -361,6 +512,15 @@ async fn api_workspaces_browse(
         )
             .into_response();
     }
+    let Ok(_picker_guard) = state.browse_mutex.clone().try_lock_owned() else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({
+                "error": "A native folder picker dialog is already open; complete or cancel it first"
+            })),
+        )
+            .into_response();
+    };
     match tokio::task::spawn_blocking(pick_folder_native).await {
         Ok(Ok(Some(path))) => Json(serde_json::json!({
             "path": path.display().to_string(),
@@ -402,11 +562,16 @@ async fn api_workspaces_remove(
         )
             .into_response();
     }
-    let reg = state.workspace_registry.clone();
+    let st_clone = state.clone();
     let raw_path = PathBuf::from(req.path.trim());
-    match tokio::task::spawn_blocking(move || reg.remove_workspace(&raw_path)).await {
-        Ok(Ok(removed)) => {
-            let (_, workspaces) = state.effective_workspaces();
+    let res = tokio::task::spawn_blocking(move || {
+        let removed = st_clone.workspace_registry.remove_workspace(&raw_path)?;
+        let (_, workspaces) = st_clone.effective_workspaces();
+        Ok::<_, anyhow::Error>((removed, workspaces))
+    })
+    .await;
+    match res {
+        Ok(Ok((removed, workspaces))) => {
             Json(serde_json::json!({ "removed": removed, "workspaces": workspaces })).into_response()
         }
         Ok(Err(e)) => (
@@ -462,18 +627,6 @@ async fn api_verify(
     };
 
     let requested = PathBuf::from(req.repo_path.trim());
-    let (allowed_roots, _) = state.effective_workspaces();
-    let canon = match canonicalize_within_root(&requested, &allowed_roots) {
-        Ok(p) => p,
-        Err(_) => {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(serde_json::json!({ "error": "Target path is outside allowed workspace roots or inaccessible" })),
-            )
-                .into_response();
-        }
-    };
-
     let opts = VerifyOptions {
         pr_metadata_text: req.pr_metadata.filter(|s| !s.trim().is_empty()),
         spec_text: req.spec_text.filter(|s| !s.trim().is_empty()),
@@ -485,15 +638,32 @@ async fn api_verify(
         ..VerifyOptions::default()
     };
 
-    let ledger = state.ledger.clone();
-    let res = tokio::task::spawn_blocking(move || run_verification_pipeline(&canon, &opts)).await;
+    let st_clone = state.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let (allowed_roots, _) = st_clone.effective_workspaces();
+        let canon = canonicalize_within_root(&requested, &allowed_roots).map_err(|_| {
+            (
+                StatusCode::FORBIDDEN,
+                "Target path is outside allowed workspace roots or inaccessible".to_string(),
+            )
+        })?;
+        let (cert, _) = run_verification_pipeline(&canon, &opts)
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("Verification failed: {e}")))?;
+        let _ = st_clone.ledger.append("gui", &cert);
+        Ok::<_, (StatusCode, String)>(cert)
+    })
+    .await;
 
     match res {
-        Ok(Ok((cert, _))) => {
-            let _ = ledger.append("gui", &cert);
+        Ok(Ok(cert)) => {
             let markdown = render_markdown_evidence_packet(&cert);
             let sarif = render_sarif(&cert);
-            let dsse = sign_dsse_in_toto(&cert.bundle, Some(&state.signing_key_hex)).ok();
+            let dsse = sign_dsse_in_toto_with_mode(
+                &cert.bundle,
+                Some(&state.signing_key_hex),
+                state.ephemeral_session_key,
+            )
+            .ok();
             Json(serde_json::json!({
                 "certificate": cert,
                 "dsse": dsse,
@@ -502,11 +672,7 @@ async fn api_verify(
             }))
             .into_response()
         }
-        Ok(Err(e)) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": format!("Verification failed: {e}") })),
-        )
-            .into_response(),
+        Ok(Err((code, msg))) => (code, Json(serde_json::json!({ "error": msg }))).into_response(),
         Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": "Internal verification worker error" })),
@@ -522,6 +688,8 @@ struct VerifyGitHubApiRequest {
     spec_text: Option<String>,
     max_poisons: Option<usize>,
     skip_autopoison: Option<bool>,
+    #[serde(default)]
+    pub allow_process_execution: bool,
 }
 
 async fn api_verify_github(
@@ -531,6 +699,15 @@ async fn api_verify_github(
 ) -> impl IntoResponse {
     if let Err((code, msg)) = verify_same_origin(&headers, &state) {
         return (code, Json(serde_json::json!({ "error": msg }))).into_response();
+    }
+    if state.lock_workspaces {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "Remote GitHub verification is disabled when workspaces are locked (--lock-workspaces)"
+            })),
+        )
+            .into_response();
     }
 
     let target = match parse_github_target(&req.github_url) {
@@ -552,11 +729,18 @@ async fn api_verify_github(
             .into_response();
     };
 
+    // CRITICAL-CS-02: Never execute untrusted remote code inside plain Process fallback
+    // unless the operator explicitly opted in (`allow_process_execution: true`) or a strong
+    // sandbox (`Docker` / `VoidWin32`) is active.
+    let force_safe_static =
+        state.sandbox_backend == SandboxBackend::Process && !req.allow_process_execution;
+    let skip_autopoison = req.skip_autopoison.unwrap_or(false) || force_safe_static;
+
     let opts = VerifyOptions {
         pr_metadata_text: req.pr_metadata.filter(|s| !s.trim().is_empty()),
         spec_text: req.spec_text.filter(|s| !s.trim().is_empty()),
         max_poisons: req.max_poisons.unwrap_or(16).clamp(1, 64),
-        skip_autopoison: req.skip_autopoison.unwrap_or(false),
+        skip_autopoison,
         signing_key_hex: Some(state.signing_key_hex.clone()),
         signing_key_ephemeral: state.ephemeral_session_key,
         ..VerifyOptions::default()
@@ -564,6 +748,7 @@ async fn api_verify_github(
 
     let ledger = state.ledger.clone();
     let sk = state.signing_key_hex.clone();
+    let eph = state.ephemeral_session_key;
     let display = target.display_name();
     let res = tokio::task::spawn_blocking(move || {
         let cloned = clone_github_ephemeral(&target)?;
@@ -572,22 +757,24 @@ async fn api_verify_github(
         run_opts.git_commit_sha_override = cloned.commit_sha.clone();
         let (cert, _) = run_verification_pipeline(&cloned.repo_path, &run_opts)?;
         // `cloned` drops here and deletes the temporary checkout directory immediately
+        drop(cloned);
+        let _ = ledger.append("gui_github", &cert);
         Ok::<_, anyhow::Error>(cert)
     })
     .await;
 
     match res {
         Ok(Ok(cert)) => {
-            let _ = ledger.append("gui_github", &cert);
             let markdown = render_markdown_evidence_packet(&cert);
             let sarif = render_sarif(&cert);
-            let dsse = sign_dsse_in_toto(&cert.bundle, Some(&sk)).ok();
+            let dsse = sign_dsse_in_toto_with_mode(&cert.bundle, Some(&sk), eph).ok();
             Json(serde_json::json!({
                 "certificate": cert,
                 "dsse": dsse,
                 "markdown": markdown,
                 "sarif": sarif,
-                "github_target": display
+                "github_target": display,
+                "process_execution_skipped_for_safety": force_safe_static
             }))
             .into_response()
         }
@@ -646,6 +833,8 @@ async fn api_approve(
     let ledger = state.ledger.clone();
     let cert_sha = req.certificate_sha256.trim().to_string();
     let sk = state.signing_key_hex.clone();
+    let expected_pub_hex = state.public_key_hex.clone();
+    let eph = state.ephemeral_session_key;
     let reviewer = req.reviewer;
     let rationale = req.rationale;
 
@@ -657,6 +846,16 @@ async fn api_approve(
                     .to_string(),
             ));
         };
+        if !cert
+            .public_key_hex
+            .trim()
+            .eq_ignore_ascii_case(expected_pub_hex.trim())
+        {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "CERTIFICATE_KEY_MISMATCH: Certificate public_key_hex does not match this server's signing key (foreign or tampered certificate rejected)".to_string(),
+            ));
+        }
         let approval =
             build_human_approval(&cert, &reviewer, decision, &rationale).map_err(|e| {
                 let msg = format!("{e}");
@@ -667,8 +866,8 @@ async fn api_approve(
                 };
                 (code, msg)
             })?;
-        let dsse = sign_human_approval_dsse(&approval, Some(&sk))
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("signing failed: {e}")))?;
+        let dsse = sign_human_approval_dsse_with_mode(&cert, &approval, Some(&sk), eph)
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("signing failed: {e}")))?;
         let record = ledger
             .append_approval(&approval, &dsse)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("ledger write failed: {e}")))?;
@@ -720,16 +919,15 @@ async fn api_incidents_run(
     match req.incident_id {
         Some(id) if !id.trim().is_empty() => {
             let res = tokio::task::spawn_blocking(move || {
-                run_single_enterprise_incident_with_key(&id, sk, eph)
+                let item = run_single_enterprise_incident_with_key(&id, sk, eph)?;
+                if let Some(ref c) = item.certificate {
+                    let _ = ledger.append("incident_lab", c);
+                }
+                Ok::<_, anyhow::Error>(item)
             })
             .await;
             match res {
-                Ok(Ok(item)) => {
-                    if let Some(ref c) = item.certificate {
-                        let _ = ledger.append("incident_lab", c);
-                    }
-                    Json(serde_json::json!({ "result": item })).into_response()
-                }
+                Ok(Ok(item)) => Json(serde_json::json!({ "result": item })).into_response(),
                 Ok(Err(e)) => (
                     StatusCode::BAD_REQUEST,
                     Json(serde_json::json!({ "error": format!("{e}") })),
@@ -743,16 +941,18 @@ async fn api_incidents_run(
             }
         }
         _ => {
-            let res =
-                tokio::task::spawn_blocking(move || run_all_enterprise_incidents_with_key(sk, eph))
-                    .await;
+            let res = tokio::task::spawn_blocking(move || {
+                let summary = run_all_enterprise_incidents_with_key(sk, eph)?;
+                for r in &summary.results {
+                    if let Some(ref c) = r.certificate {
+                        let _ = ledger.append("incident_lab", c);
+                    }
+                }
+                Ok::<_, anyhow::Error>(summary)
+            })
+            .await;
             match res {
                 Ok(Ok(summary)) => {
-                    for r in &summary.results {
-                        if let Some(ref c) = r.certificate {
-                            let _ = ledger.append("incident_lab", c);
-                        }
-                    }
                     Json(serde_json::json!({ "summary": summary })).into_response()
                 }
                 Ok(Err(e)) => (
@@ -871,9 +1071,11 @@ pub async fn serve_cockpit(cfg: CockpitConfig) -> Result<()> {
     };
 
     let state = Arc::new(AppState {
+        configured_host: cfg.host.clone(),
         port: bound_addr.port(),
         allow_remote_unsafe: cfg.allow_remote_unsafe,
         csrf_token: uuid::Uuid::new_v4().simple().to_string(),
+        binary_sha256: compute_current_exe_sha256(),
         cli_workspace_roots: cfg.workspace_roots,
         denied_roots: cfg.denied_roots,
         workspace_registry: WorkspaceRegistry::new(cfg.workspace_registry_path),
@@ -884,16 +1086,35 @@ pub async fn serve_cockpit(cfg: CockpitConfig) -> Result<()> {
         ephemeral_session_key,
         sandbox_backend: SandboxBackend::auto_detect(),
         exec_semaphore: Arc::new(Semaphore::new(2)),
+        browse_mutex: Arc::new(AsyncMutex::new(())),
     });
 
-    let app = Router::new()
+    let app = build_cockpit_router(state.clone());
+
+    eprintln!(
+        "Custodian Seal Cockpit listening on http://{} (sandbox={}, grade={}, pubkey={}..., ephemeral={})",
+        bound_addr,
+        state.sandbox_backend.as_str(),
+        state.sandbox_backend.isolation_grade(),
+        &state.public_key_hex[..16],
+        state.ephemeral_session_key
+    );
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+fn build_cockpit_router(state: Arc<AppState>) -> Router {
+    Router::new()
         .route("/", get(serve_index))
         .route("/styles.css", get(serve_css))
         .route("/app.js", get(serve_js))
         .route("/api/health", get(api_health))
         .route("/api/runs", get(api_runs))
         .route("/api/metrics", get(api_metrics))
-        .route("/api/workspaces", get(api_workspaces_list).post(api_workspaces_add))
+        .route(
+            "/api/workspaces",
+            get(api_workspaces_list).post(api_workspaces_add),
+        )
         .route("/api/workspaces/browse", post(api_workspaces_browse))
         .route("/api/workspaces/remove", post(api_workspaces_remove))
         .route("/api/approvals", get(api_approvals_list))
@@ -907,19 +1128,277 @@ pub async fn serve_cockpit(cfg: CockpitConfig) -> Result<()> {
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(
             state.clone(),
+            csrf_guard_middleware,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
             host_guard_middleware,
         ))
         .layer(middleware::from_fn(security_headers_middleware))
-        .with_state(state.clone());
+        .with_state(state)
+}
 
-    eprintln!(
-        "Custodian Seal Cockpit listening on http://{} (sandbox={}, grade={}, pubkey={}..., ephemeral={})",
-        bound_addr,
-        state.sandbox_backend.as_str(),
-        state.sandbox_backend.isolation_grade(),
-        &state.public_key_hex[..16],
-        state.ephemeral_session_key
-    );
-    axum::serve(listener, app).await?;
-    Ok(())
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use verigate_core::{
+        sign_certificate, GateDecision, RiskTier, VerificationBundle, SCHEMA_VERSION,
+    };
+
+    fn make_test_state(
+        tmp: &std::path::Path,
+        port: u16,
+        lock_workspaces: bool,
+        allow_remote_unsafe: bool,
+        configured_host: &str,
+    ) -> Arc<AppState> {
+        let (priv_k, pub_k) = generate_keypair_hex();
+        Arc::new(AppState {
+            configured_host: configured_host.to_string(),
+            port,
+            allow_remote_unsafe,
+            csrf_token: "test-csrf-token-123".to_string(),
+            binary_sha256: compute_current_exe_sha256(),
+            cli_workspace_roots: vec![tmp.to_path_buf()],
+            denied_roots: vec![],
+            workspace_registry: WorkspaceRegistry::new(tmp.join("workspaces.json")),
+            lock_workspaces,
+            ledger: RunLedger::new(tmp.join("ledger.jsonl")),
+            signing_key_hex: priv_k,
+            public_key_hex: pub_k,
+            ephemeral_session_key: false,
+            sandbox_backend: SandboxBackend::Process,
+            exec_semaphore: Arc::new(Semaphore::new(2)),
+            browse_mutex: Arc::new(AsyncMutex::new(())),
+        })
+    }
+
+    #[test]
+    fn host_and_origin_guards_handle_port_80_uppercase_origin_and_remote_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("repo");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        // 1. Port 80 allows port-less loopback Host and case-insensitive Origin
+        assert!(is_allowed_loopback_host("localhost", 80));
+        assert!(is_allowed_loopback_host("127.0.0.1", 80));
+        assert!(is_allowed_loopback_host("[::1]", 80));
+        assert!(!is_allowed_loopback_host("localhost", 7777));
+
+        let st80 = make_test_state(&ws, 80, false, false, "127.0.0.1");
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("HTTP://LocalHost"),
+        );
+        h.insert(
+            "x-custodian-token",
+            HeaderValue::from_static("test-csrf-token-123"),
+        );
+        assert!(verify_same_origin(&h, &st80).is_ok());
+
+        // 2. Remote unsafe mode with specific IP still enforces Host match AND X-Custodian-Token!
+        let st_remote = make_test_state(&ws, 7777, false, true, "192.168.1.50");
+        assert!(is_allowed_configured_host(
+            "192.168.1.50:7777",
+            "192.168.1.50",
+            7777
+        ));
+        assert!(!is_allowed_configured_host(
+            "evil.attacker.com:7777",
+            "192.168.1.50",
+            7777
+        ));
+        let mut h_missing_tok = HeaderMap::new();
+        h_missing_tok.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://192.168.1.50:7777"),
+        );
+        assert!(verify_same_origin(&h_missing_tok, &st_remote).is_err());
+    }
+
+    async fn send_http_once(
+        app: Router,
+        port_override_host: &str,
+        method: &str,
+        uri: &str,
+        extra_headers: &[(&str, &str)],
+        body: &str,
+    ) -> (u16, String) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let host_val = port_override_host.to_string();
+        let method_s = method.to_string();
+        let uri_s = uri.to_string();
+        let hdrs: Vec<(String, String)> = extra_headers
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        let body_s = body.to_string();
+
+        let raw_resp = tokio::task::spawn_blocking(move || {
+            use std::io::{Read, Write};
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut req_txt = format!(
+                "{method_s} {uri_s} HTTP/1.1\r\nHost: {host_val}\r\nConnection: close\r\nContent-Length: {}\r\n",
+                body_s.len()
+            );
+            for (k, v) in &hdrs {
+                req_txt.push_str(&format!("{k}: {v}\r\n"));
+            }
+            req_txt.push_str("\r\n");
+            req_txt.push_str(&body_s);
+            stream.write_all(req_txt.as_bytes()).unwrap();
+            let mut buf = String::new();
+            let _ = stream.read_to_string(&mut buf);
+            buf
+        })
+        .await
+        .unwrap();
+
+        server.abort();
+        let first_line = raw_resp.lines().next().unwrap_or("");
+        let code: u16 = first_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let resp_body = raw_resp
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b.to_string())
+            .unwrap_or_default();
+        (code, resp_body)
+    }
+
+    #[tokio::test]
+    async fn csrf_runs_before_json_parse_github_respects_lock_and_approve_checks_signer_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("repo");
+        std::fs::create_dir_all(&ws).unwrap();
+        let state = make_test_state(&ws, 7777, true, false, "127.0.0.1");
+        let app = build_cockpit_router(state.clone());
+
+        // 1. Malformed JSON without CSRF token MUST fail 403 Forbidden BEFORE JSON body extraction!
+        let (code_csrf, _) = send_http_once(
+            app.clone(),
+            "127.0.0.1:7777",
+            "POST",
+            "/api/verify",
+            &[("Content-Type", "application/json")],
+            "{invalid-json",
+        )
+        .await;
+        assert_eq!(code_csrf, 403);
+
+        // 2. api_verify_github MUST return 403 Forbidden when lock_workspaces == true
+        let (code_gh, _) = send_http_once(
+            app.clone(),
+            "127.0.0.1:7777",
+            "POST",
+            "/api/verify/github",
+            &[
+                ("Content-Type", "application/json"),
+                ("X-Custodian-Token", "test-csrf-token-123"),
+            ],
+            r#"{"github_url":"https://github.com/ModernOps888/custodian-seal"}"#,
+        )
+        .await;
+        assert_eq!(code_gh, 403);
+
+        // 3. GET /api/health exposes binary_sha256 (64-hex) and git_commit
+        let (code_health, health_body) = send_http_once(
+            app.clone(),
+            "127.0.0.1:7777",
+            "GET",
+            "/api/health",
+            &[],
+            "",
+        )
+        .await;
+        assert_eq!(code_health, 200);
+        let health_val: serde_json::Value = serde_json::from_str(&health_body).unwrap();
+        let bin_sha = health_val["binary_sha256"].as_str().unwrap_or("");
+        assert_eq!(bin_sha.len(), 64);
+        assert!(health_val.get("git_commit").is_some());
+
+        // 4. Foreign-key certificate written into ledger MUST be rejected by POST /api/approve!
+        let (foreign_priv, _) = generate_keypair_hex();
+        let now = chrono::Utc::now();
+        let foreign_cert = sign_certificate(
+            VerificationBundle {
+                schema_version: SCHEMA_VERSION.to_string(),
+                product_name: PRODUCT_NAME.to_string(),
+                tool_version: TOOL_VERSION.to_string(),
+                bundle_id: "CS-FOREIGN-1".to_string(),
+                nonce: "n".to_string(),
+                timestamp_utc: now.to_rfc3339(),
+                expires_at_utc: (now + chrono::Duration::hours(24)).to_rfc3339(),
+                target_name: "repo".to_string(),
+                target_sha256: "b".repeat(64),
+                git_commit_sha: None,
+                risk_tier: RiskTier::Tier2FullStack,
+                risk_reasons: vec![],
+                decision: GateDecision::HumanEvidenceReview,
+                trust_score: 100,
+                decision_reasons: vec![],
+                framing_biases_stripped: 0,
+                findings: vec![],
+                autopoison: None,
+                oracle: None,
+                claim_dag: vec![],
+                evidence_artifacts: vec![],
+                upstream_attestations: vec![],
+                escalations: vec![],
+            },
+            Some(&foreign_priv),
+        )
+        .unwrap();
+        let foreign_sha = foreign_cert.bundle_sha256.clone();
+        state.ledger.append("cli", &foreign_cert).unwrap();
+
+        let (code_app, _) = send_http_once(
+            app,
+            "127.0.0.1:7777",
+            "POST",
+            "/api/approve",
+            &[
+                ("Content-Type", "application/json"),
+                ("X-Custodian-Token", "test-csrf-token-123"),
+            ],
+            &serde_json::json!({
+                "certificate_sha256": foreign_sha,
+                "reviewer": "alice",
+                "decision": "approved",
+                "rationale": "trying to approve foreign cert"
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(code_app, 403);
+
+        // 5. Single-flight browse_mutex returns 429 Too Many Requests when picker is already active
+        let state_unlocked = make_test_state(&ws, 7777, false, false, "127.0.0.1");
+        let _held_picker = state_unlocked.browse_mutex.clone().try_lock_owned().unwrap();
+        let app_unlocked = build_cockpit_router(state_unlocked);
+        let (code_browse, _) = send_http_once(
+            app_unlocked,
+            "127.0.0.1:7777",
+            "POST",
+            "/api/workspaces/browse",
+            &[
+                ("Content-Type", "application/json"),
+                ("X-Custodian-Token", "test-csrf-token-123"),
+            ],
+            "{}",
+        )
+        .await;
+        assert_eq!(code_browse, 429);
+    }
 }

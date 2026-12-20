@@ -230,13 +230,128 @@ pub fn validate_safe_rel_path(rel_path: &str) -> Result<PathBuf> {
     Ok(clean)
 }
 
-/// Ensures `target` resolves strictly inside `allowed_roots` returning a uniform opaque error
-/// to eliminate host path-existence oracles (fixes MED-05).
+/// Sensitive credential and configuration directory segments blocked from ever being registered
+/// or traversed as a Custodian Seal workspace root.
+pub const BLOCKED_WORKSPACE_SEGMENTS: &[&str] = &[
+    "/.ssh",
+    "/.aws",
+    "/.gnupg",
+    "/.custodian-seal",
+    "/.gemini",
+    "/.kube",
+    "/.docker",
+    "/.spine",
+    "/.config/gcloud",
+    "/.cargo",
+    "/.azure",
+    "/appdata",
+    "/.config/gh",
+    "/.npm",
+];
+
+/// Detects both POSIX/Windows symlinks AND Windows NTFS reparse points (directory junctions).
+pub fn is_symlink_or_reparse_meta(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+/// Inspects `path` and every ancestor directory below the filesystem root using `symlink_metadata`
+/// so post-registration symlinks or Windows NTFS junctions fail closed.
+pub fn path_has_symlink_or_reparse_ancestor(path: &Path) -> Result<bool> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    for anc in abs.ancestors() {
+        if anc.parent().is_none() {
+            break;
+        }
+        let meta = fs::symlink_metadata(anc)?;
+        if is_symlink_or_reparse_meta(&meta) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn normalize_canon_forward_lower(path: &Path) -> String {
+    let s = path.display().to_string();
+    let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    stripped
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+}
+
+/// Checks whether a canonical path resolves inside any blocked credential/config directory segment.
+/// On Windows, `%TEMP%` lives under `AppData\Local\Temp`, so ephemeral subdirectories strictly
+/// underneath `std::env::temp_dir()` are permitted unless they themselves contain `/appdata` or
+/// any other blocked credential segment.
+pub fn path_has_blocked_credential_segment(canon_path: &Path) -> bool {
+    let key_fwd = normalize_canon_forward_lower(canon_path);
+    let temp_norm = fs::canonicalize(std::env::temp_dir())
+        .ok()
+        .map(|p| normalize_canon_forward_lower(&p));
+
+    for seg in BLOCKED_WORKSPACE_SEGMENTS {
+        if *seg == "/appdata" {
+            let check_slice = match temp_norm.as_deref() {
+                Some(t) if !t.is_empty() && key_fwd.starts_with(&format!("{t}/")) => {
+                    &key_fwd[t.len()..]
+                }
+                _ => key_fwd.as_str(),
+            };
+            if check_slice.ends_with("/appdata") || check_slice.contains("/appdata/") {
+                return true;
+            }
+        } else if key_fwd.ends_with(seg) || key_fwd.contains(&format!("{seg}/")) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Ensures `target` resolves strictly inside `allowed_roots` while re-validating `symlink_metadata`
+/// (rejecting symlinks and Windows junctions on `target`, `root`, and their ancestors) plus
+/// `BLOCKED_WORKSPACE_SEGMENTS`, returning a uniform opaque error (fixes MED-05 & post-reg junctions).
 pub fn canonicalize_within_root(target: &Path, allowed_roots: &[PathBuf]) -> Result<PathBuf> {
     let opaque_err = || anyhow!("access denied or invalid workspace path");
+    if target.as_os_str().is_empty() {
+        return Err(opaque_err());
+    }
+    if path_has_symlink_or_reparse_ancestor(target).unwrap_or(true) {
+        return Err(opaque_err());
+    }
     let canon_target = fs::canonicalize(target).map_err(|_| opaque_err())?;
+    if canon_target.parent().is_none()
+        || path_has_symlink_or_reparse_ancestor(&canon_target).unwrap_or(true)
+        || path_has_blocked_credential_segment(&canon_target)
+    {
+        return Err(opaque_err());
+    }
     for root in allowed_roots {
+        if root.as_os_str().is_empty() {
+            continue;
+        }
+        if path_has_symlink_or_reparse_ancestor(root).unwrap_or(true) {
+            continue;
+        }
         if let Ok(canon_root) = fs::canonicalize(root) {
+            if canon_root.parent().is_none()
+                || path_has_symlink_or_reparse_ancestor(&canon_root).unwrap_or(true)
+                || path_has_blocked_credential_segment(&canon_root)
+            {
+                continue;
+            }
             if canon_target.starts_with(&canon_root) {
                 return Ok(canon_target);
             }
@@ -280,7 +395,7 @@ fn read_and_hash_once(
     remaining_hash_budget: u64,
 ) -> Result<(u64, Option<Vec<u8>>, bool)> {
     let meta = fs::symlink_metadata(path).with_context(|| format!("stat {}", path.display()))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    if is_symlink_or_reparse_meta(&meta) || !meta.file_type().is_file() {
         return Err(anyhow!("refusing symlink or non-regular file"));
     }
 
@@ -434,11 +549,12 @@ fn walk_rec(
             stripped_secret_entries.push(rel.clone());
         }
 
-        let ft = entry.file_type()?;
-        if ft.is_symlink() {
+        let meta = fs::symlink_metadata(&path)?;
+        if is_symlink_or_reparse_meta(&meta) {
             symlinks_skipped.push(rel);
             continue;
         }
+        let ft = meta.file_type();
         if ft.is_dir() {
             walk_rec(
                 root,

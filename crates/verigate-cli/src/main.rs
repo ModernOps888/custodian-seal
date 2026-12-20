@@ -114,6 +114,15 @@ enum Commands {
         sarif_out: Option<PathBuf>,
         #[arg(long)]
         diff_file: Option<PathBuf>,
+        /// Compute unified diff directly via git (`--git-diff` for HEAD, or `--git-diff <REV>`)
+        #[arg(
+            long,
+            value_name = "REV",
+            num_args = 0..=1,
+            default_missing_value = "HEAD",
+            conflicts_with = "diff_file"
+        )]
+        git_diff: Option<String>,
         #[arg(long)]
         pr_metadata_file: Option<PathBuf>,
         #[arg(long)]
@@ -186,6 +195,12 @@ enum Commands {
         /// Unsafe override: allow unpinned self-signed certificates (for local debugging only; never use in CI)
         #[arg(long)]
         allow_unpinned_self_signed_unsafe: bool,
+        /// Allow cryptographically valid envelopes carrying a BLOCK or REJECTED verdict to exit 0 (forensic inspection)
+        #[arg(long)]
+        allow_blocked_envelope: bool,
+        /// Require a cryptographically valid human_approval DSSE attestation with decision == approved
+        #[arg(long)]
+        require_human_approval: bool,
     },
     /// Generate a fresh Ed25519 signing keypair (writes private key to file safely by default)
     Keygen {
@@ -392,6 +407,169 @@ fn resolve_workspace_roots(provided: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
     Ok(vec![std::env::current_dir()?])
 }
 
+fn kill_cli_child_tree(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        let pid = child.id();
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdin( std::process::Stdio::null() )
+            .stdout( std::process::Stdio::null() )
+            .stderr( std::process::Stdio::null() )
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn compute_git_diff_text(repo_dir: &Path, rev: &str) -> Result<String> {
+    let clean_rev = rev.trim();
+    if clean_rev.is_empty() || clean_rev.len() > 256 {
+        return Err(anyhow!("--git-diff revision must be 1..=256 characters"));
+    }
+    if clean_rev.starts_with('-') {
+        return Err(anyhow!(
+            "invalid --git-diff revision `{clean_rev}` (leading '-' rejected to prevent git flag injection)"
+        ));
+    }
+    if clean_rev
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(anyhow!(
+            "invalid --git-diff revision `{clean_rev}` (whitespace and control characters are disallowed)"
+        ));
+    }
+
+    let mut cmd = std::process::Command::new("git");
+    cmd.current_dir(repo_dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args([
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--unified=0",
+            clean_rev,
+            "--",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("spawning git diff in {}", repo_dir.display()))?;
+
+    let max_bytes = MAX_CLI_INPUT_BYTES as usize;
+    let out_handle = child.stdout.take().map(|mut r| {
+        std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            let mut buf = [0u8; 8192];
+            let mut overflow = false;
+            loop {
+                match r.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if captured.len() + n <= max_bytes {
+                            captured.extend_from_slice(&buf[..n]);
+                        } else {
+                            overflow = true;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            (captured, overflow)
+        })
+    });
+    let err_handle = child.stderr.take().map(|mut r| {
+        std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match r.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let rem = 8192usize.saturating_sub(captured.len());
+                        if rem > 0 {
+                            captured.extend_from_slice(&buf[..n.min(rem)]);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            String::from_utf8_lossy(&captured).into_owned()
+        })
+    });
+
+    let start = std::time::Instant::now();
+    let timeout = std::time::Duration::from_secs(30);
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if start.elapsed() >= timeout {
+            kill_cli_child_tree(&mut child);
+            return Err(anyhow!("git diff timed out after 30s"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+
+    let (stdout_bytes, overflow) = out_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_else(|| (Vec::new(), false));
+    let stderr_txt = err_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if !status.success() {
+        return Err(anyhow!(
+            "git diff `{clean_rev}` failed in {}: {}",
+            repo_dir.display(),
+            stderr_txt.trim()
+        ));
+    }
+    if overflow {
+        return Err(anyhow!(
+            "git diff output exceeds {} byte safety cap",
+            MAX_CLI_INPUT_BYTES
+        ));
+    }
+    String::from_utf8(stdout_bytes)
+        .map_err(|_| anyhow!("git diff output contained invalid non-UTF-8 bytes"))
+}
+
+fn evaluate_cert_verify_gate(
+    res: &verigate_core::CertificateVerification,
+    allow_blocked_envelope: bool,
+    require_human_approval: bool,
+) -> std::result::Result<(), String> {
+    if !res.valid {
+        return Err(res.reason.clone());
+    }
+    if require_human_approval
+        && (res.artifact_kind.as_deref() != Some("human_approval")
+            || res.human_decision.as_deref() != Some("approved"))
+    {
+        return Err(format!(
+            "--require-human-approval requires artifact_kind=\"human_approval\" with human_decision=\"approved\" (got artifact_kind={:?}, human_decision={:?})",
+            res.artifact_kind, res.human_decision
+        ));
+    }
+    if !allow_blocked_envelope
+        && (res.gate_decision.as_deref() == Some("block")
+            || res.human_decision.as_deref() == Some("rejected"))
+    {
+        return Err(format!(
+            "envelope is cryptographically valid but carries a non-passing verdict (gate_decision={:?}, human_decision={:?}); pass --allow-blocked-envelope to exit 0 during forensic inspection",
+            res.gate_decision, res.human_decision
+        ));
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
@@ -412,6 +590,7 @@ fn run() -> Result<ExitCode> {
             dsse_out,
             sarif_out,
             diff_file,
+            git_diff,
             pr_metadata_file,
             spec_file,
             test_cmd,
@@ -440,15 +619,30 @@ fn run() -> Result<ExitCode> {
                 timeout_ms,
                 ..VerifyOptions::default()
             };
+            let apply_git_diff = |target_dir: &Path, opts: &mut VerifyOptions| -> Result<()> {
+                if let Some(ref rev) = git_diff {
+                    let raw_diff = compute_git_diff_text(target_dir, rev)?;
+                    if raw_diff.trim().is_empty() {
+                        opts.skip_autopoison = true;
+                        opts.diff_text = Some("# git-diff empty\n".to_string());
+                    } else {
+                        opts.diff_text = Some(raw_diff);
+                    }
+                }
+                Ok(())
+            };
             let (cert, ledger_source) = if looks_like_github_target(&repo) {
                 let target = parse_github_target(&repo)?;
                 let cloned = clone_github_ephemeral(&target)?;
+                apply_git_diff(&cloned.repo_path, &mut opts)?;
                 opts.target_name_override = Some(cloned.display_name.clone());
                 opts.git_commit_sha_override = cloned.commit_sha.clone();
                 let (c, _) = run_verification_pipeline(&cloned.repo_path, &opts)?;
                 (c, "cli_github")
             } else {
-                let (c, _) = run_verification_pipeline(Path::new(&repo), &opts)?;
+                let repo_path = Path::new(&repo);
+                apply_git_diff(repo_path, &mut opts)?;
+                let (c, _) = run_verification_pipeline(repo_path, &opts)?;
                 (c, "cli")
             };
             let _ = RunLedger::new(RunLedger::default_path()).append(ledger_source, &cert);
@@ -558,6 +752,8 @@ fn run() -> Result<ExitCode> {
             expected_target_sha256,
             allow_ephemeral_unsafe,
             allow_unpinned_self_signed_unsafe,
+            allow_blocked_envelope,
+            require_human_approval,
         } => {
             let raw = read_bounded_file(&cert_file)?;
             if trusted_pubkey.is_empty() {
@@ -578,7 +774,12 @@ fn run() -> Result<ExitCode> {
             };
             let res = verify_any_certificate_json(&raw, &policy)?;
             println!("{}", serde_json::to_string_pretty(&res)?);
-            if !res.valid {
+            if let Err(gate_err) =
+                evaluate_cert_verify_gate(&res, allow_blocked_envelope, require_human_approval)
+            {
+                if res.valid {
+                    eprintln!("custodian cert-verify verdict gate: {gate_err}");
+                }
                 return Ok(ExitCode::from(1));
             }
             Ok(ExitCode::SUCCESS)
@@ -780,12 +981,24 @@ fn run() -> Result<ExitCode> {
             } else {
                 HumanReviewDecision::Approved
             };
-            let signing_key_hex = load_signing_key(signing_key_file.as_deref())?;
+            let signing_key_hex = load_signing_key(signing_key_file.as_deref())?.ok_or_else(|| {
+                anyhow!(
+                    "human sign-off requires --signing-key-file (or CUSTODIAN_SIGNING_KEY) matching the certificate's Ed25519 public key"
+                )
+            })?;
+            let signer_pub_hex = derive_public_key_hex(&signing_key_hex)?;
+            if !cert
+                .public_key_hex
+                .trim()
+                .eq_ignore_ascii_case(&signer_pub_hex)
+            {
+                return Err(anyhow!(
+                    "CERTIFICATE_KEY_MISMATCH: certificate public_key_hex ({}) does not match signer public key ({signer_pub_hex}); refusing to approve foreign or tampered certificate",
+                    cert.public_key_hex
+                ));
+            }
             let approval = build_human_approval(&cert, &reviewer, decision, &note)?;
-            let dsse = sign_human_approval_dsse(
-                &approval,
-                signing_key_hex.as_deref().map(|s| s.as_str()),
-            )?;
+            let dsse = sign_human_approval_dsse(&cert, &approval, Some(signing_key_hex.as_str()))?;
             let _ = ledger.append_approval(&approval, &dsse);
             let dsse_json = serde_json::to_string_pretty(&dsse)?;
             if let Some(out_path) = dsse_out {
@@ -885,5 +1098,76 @@ fn run() -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use verigate_core::CertificateVerification;
+
+    #[test]
+    fn cert_verify_gate_fails_closed_on_block_rejected_and_enforces_human_approval() {
+        let mk = |kind: &str, gate: Option<&str>, human: Option<&str>| CertificateVerification {
+            valid: true,
+            digest_matches: true,
+            signature_valid: true,
+            key_trusted: true,
+            not_expired: true,
+            expected_sha256: "a".repeat(64),
+            recorded_sha256: "a".repeat(64),
+            reason: "VERIFIED".to_string(),
+            artifact_kind: Some(kind.to_string()),
+            gate_decision: gate.map(String::from),
+            human_decision: human.map(String::from),
+        };
+
+        // 1. Cryptographically valid BLOCK cert MUST fail exit gate unless --allow-blocked-envelope
+        let blocked_cert = mk("verification_certificate", Some("block"), None);
+        assert!(evaluate_cert_verify_gate(&blocked_cert, false, false).is_err());
+        assert!(evaluate_cert_verify_gate(&blocked_cert, true, false).is_ok());
+
+        // 2. Cryptographically valid REJECTED human DSSE MUST fail unless --allow-blocked-envelope
+        let rejected_human = mk(
+            "human_approval",
+            Some("human_evidence_review"),
+            Some("rejected"),
+        );
+        assert!(evaluate_cert_verify_gate(&rejected_human, false, false).is_err());
+        assert!(evaluate_cert_verify_gate(&rejected_human, true, false).is_ok());
+        assert!(evaluate_cert_verify_gate(&rejected_human, true, true).is_err());
+
+        // 3. --require-human-approval rejects machine AUTO_APPROVE certs and passes APPROVED human DSSE
+        let machine_auto = mk("verification_certificate", Some("auto_approve"), None);
+        assert!(evaluate_cert_verify_gate(&machine_auto, false, false).is_ok());
+        assert!(evaluate_cert_verify_gate(&machine_auto, false, true).is_err());
+
+        let approved_human = mk(
+            "human_approval",
+            Some("human_evidence_review"),
+            Some("approved"),
+        );
+        assert!(evaluate_cert_verify_gate(&approved_human, false, true).is_ok());
+    }
+
+    #[test]
+    fn git_diff_flag_parses_default_and_explicit_rev_and_rejects_flag_injection() {
+        let cli_default = Cli::try_parse_from(["custodian", "verify", ".", "--git-diff"]).unwrap();
+        match cli_default.command {
+            Commands::Verify { git_diff, .. } => assert_eq!(git_diff.as_deref(), Some("HEAD")),
+            _ => panic!("expected Verify"),
+        }
+
+        let cli_rev =
+            Cli::try_parse_from(["custodian", "verify", ".", "--git-diff", "origin/main"]).unwrap();
+        match cli_rev.command {
+            Commands::Verify { git_diff, .. } => {
+                assert_eq!(git_diff.as_deref(), Some("origin/main"))
+            }
+            _ => panic!("expected Verify"),
+        }
+
+        assert!(compute_git_diff_text(Path::new("."), "--output=evil").is_err());
+        assert!(compute_git_diff_text(Path::new("."), "HEAD\n--evil").is_err());
     }
 }

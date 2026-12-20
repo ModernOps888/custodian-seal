@@ -356,6 +356,19 @@ fn find_code_operators_in_line(
     hits
 }
 
+fn trim_span_bounds(source: &str, start: usize, end: usize) -> (usize, usize) {
+    let bytes = source.as_bytes();
+    let mut s = start.min(bytes.len());
+    let mut e = end.min(bytes.len());
+    while s < e && bytes[s].is_ascii_whitespace() {
+        s += 1;
+    }
+    while e > s && bytes[e - 1].is_ascii_whitespace() {
+        e -= 1;
+    }
+    (s, e)
+}
+
 /// Generates prioritized polyglot code & AI sleeper-bug poisons for a single source file.
 pub fn generate_poisons(
     rel_path: &str,
@@ -937,26 +950,45 @@ pub fn generate_poisons(
     }
 
     // Merge real tree-sitter AST poisons (handles multi-line expressions, generics, and Go accurately),
-    // deduplicate by `(byte_start, byte_end, poisoned_snippet)` keeping highest-priority category,
+    // deduplicate overlapping operator spans across line & AST mutators by normalizing
+    // `(trimmed_byte_start, trimmed_byte_end, category)` AND `(trimmed_byte_start, trimmed_byte_end, trimmed_replacement)`,
     // and pre-filter syntax-stillborn mutants BEFORE sandbox execution!
     let ast_poisons =
         crate::ast_mutators::generate_ast_poisons(rel_path, source, lang, allowed_lines);
-    let mut best_by_span: std::collections::HashMap<(usize, usize, String), PoisonMutant> =
+    let mut by_cat_span: std::collections::HashMap<(usize, usize, u8), PoisonMutant> =
         std::collections::HashMap::with_capacity(poisons.len() + ast_poisons.len());
-    for m in poisons.into_iter().chain(ast_poisons.into_iter()) {
-        let key = (m.byte_start, m.byte_end, m.poisoned_snippet.clone());
-        match best_by_span.get(&key) {
+    // Insert line mutators first, then AST mutators (AST spans have exact token bounds, so let AST
+    // replace overlapping same-category spans like `" - " -> " + "` with `"-" -> "+"`).
+    for (from_ast, m) in poisons
+        .into_iter()
+        .map(|p| (false, p))
+        .chain(ast_poisons.into_iter().map(|p| (true, p)))
+    {
+        let (ts, te) = trim_span_bounds(source, m.byte_start, m.byte_end);
+        let key = (ts, te, m.category.priority_rank());
+        if from_ast || !by_cat_span.contains_key(&key) {
+            by_cat_span.insert(key, m);
+        }
+    }
+
+    let mut best_by_repl: std::collections::HashMap<(usize, usize, String), PoisonMutant> =
+        std::collections::HashMap::with_capacity(by_cat_span.len());
+    for m in by_cat_span.into_values() {
+        let (ts, te) = trim_span_bounds(source, m.byte_start, m.byte_end);
+        let key = (ts, te, m.poisoned_snippet.trim().to_string());
+        match best_by_repl.get(&key) {
             Some(existing) if existing.category.priority_rank() <= m.category.priority_rank() => {}
             _ => {
-                best_by_span.insert(key, m);
+                best_by_repl.insert(key, m);
             }
         }
     }
+
     let mut merged: Vec<PoisonMutant> = crate::ast_mutators::filter_syntax_valid_poisons(
         rel_path,
         source,
         lang,
-        best_by_span.into_values().collect(),
+        best_by_repl.into_values().collect(),
     );
 
     merged.sort_by(|a, b| {
@@ -1020,5 +1052,16 @@ pub fn debit(balance: i64, amount: i64) -> Result<i64, &'static str> {
             .expect("swallow error generated");
         assert!(!sw.poisoned_snippet.contains("as any"));
         assert!(!sw.poisoned_snippet.contains("as never"));
+
+        // Overlapping operator spans across mutators.rs (`" - "`) and ast_mutators.rs (`"-"`)
+        // MUST deduplicate so `Ok(balance - amount)` executes ONCE instead of twice!
+        let arith_line7 = rs_poisons
+            .iter()
+            .filter(|p| p.line == 7 && p.category == PoisonCategory::ArithmeticBoundary)
+            .count();
+        assert_eq!(
+            arith_line7, 1,
+            "Ok(balance - amount) must produce 1 deduplicated ArithmeticBoundary mutant, got {arith_line7}"
+        );
     }
 }

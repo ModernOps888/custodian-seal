@@ -156,16 +156,25 @@ function setAssayMode(skipExec) {
 }
 
 function setTargetMode(mode) {
+  if (mode === "github" && state.health && state.health.workspaces_locked) {
+    $("workbench-status").textContent = "Remote GitHub verification is disabled when --lock-workspaces is active.";
+    return;
+  }
   state.targetMode = mode === "github" ? "github" : "local";
   const isGh = state.targetMode === "github";
   $("target-local").classList.toggle("active", !isGh);
   $("target-github").classList.toggle("active", isGh);
   $("field-local-path").hidden = isGh;
   $("field-github-url").hidden = !isGh;
+  const ghExecBox = $("field-github-allow-exec");
+  if (ghExecBox) {
+    const isProc = !state.health || state.health.sandbox_backend === "hermetic_process_allowlist";
+    ghExecBox.hidden = !(isGh && isProc);
+  }
   $("input-repo-path").required = !isGh;
   $("input-github-url").required = isGh;
   $("target-mode-hint").textContent = isGh
-    ? "Shallow-clones any public GitHub URL (repo, branch, or PR) into a temporary directory with hooks, fsmonitor, and submodules disabled, then deletes it immediately."
+    ? "Shallow-clones any public GitHub URL (repo, branch, or PR) into a temporary directory with hooks, fsmonitor, LFS filters, and submodules disabled, then deletes it immediately."
     : "Pick a local workspace folder on the left or add one with + Add. Runs completely offline on this machine.";
 }
 
@@ -724,6 +733,13 @@ async function fetchHealth() {
     if (addBtn) {
       addBtn.hidden = Boolean(data.workspaces_locked);
     }
+    const ghTabBtn = $("target-github");
+    if (ghTabBtn) {
+      ghTabBtn.disabled = Boolean(data.workspaces_locked);
+      if (data.workspaces_locked) {
+        ghTabBtn.title = "Disabled when --lock-workspaces is active";
+      }
+    }
     const reviewerInput = $("input-reviewer");
     if (reviewerInput && !reviewerInput.value && data.default_reviewer) {
       reviewerInput.value = data.default_reviewer;
@@ -996,9 +1012,12 @@ async function runAssaySubmit(ev) {
   btn.disabled = true;
   progress.hidden = false;
   const t0 = performance.now();
+  const allowGhProcExec = Boolean($("input-github-allow-exec") && $("input-github-allow-exec").checked);
+  const isProcBackend = !state.health || state.health.sandbox_backend === "hermetic_process_allowlist";
+  const effectiveGhSkip = skipExec || (isProcBackend && !allowGhProcExec);
   const targetLabel = isGh ? githubUrl : repoBaseName(repoPath);
   const labelPrefix = isGh
-    ? (skipExec ? "Shallow-cloning GitHub repo & running static + oracle audit" : "Shallow-cloning GitHub repo & running sandboxed autopoisoning")
+    ? (effectiveGhSkip ? "Shallow-cloning GitHub repo & running safe static + oracle audit" : "Shallow-cloning GitHub repo & running sandboxed autopoisoning")
     : (skipExec ? "Running static + oracle audit" : "Running isolated tests + AST autopoisoning");
   progressText.textContent = `${labelPrefix} (0.0s)...`;
   status.textContent = `Verifying ${targetLabel}...`;
@@ -1016,6 +1035,7 @@ async function runAssaySubmit(ev) {
           github_url: githubUrl,
           max_poisons: Number($("input-max-poisons").value) || 16,
           skip_autopoison: skipExec,
+          allow_process_execution: allowGhProcExec,
           spec_text: $("input-spec").value,
           pr_metadata: $("input-pr-meta").value,
         }
