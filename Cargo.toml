@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 license = "Apache-2.0"
 authors = ["Bart Chmiel <ModernOps888>"]
@@ -33,7 +33,7 @@ axum = "0.8"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive"] }
-ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
 hex = "0.4"
 proptest = "1"
 rand = "0.8"

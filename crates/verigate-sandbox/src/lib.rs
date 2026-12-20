@@ -356,12 +356,14 @@ fn copy_hermetic_tree(
     Ok(())
 }
 
-/// Clears read-only flags ONLY on regular files/dirs owned inside TempDir without following symlinks
-/// or Windows NTFS junctions. Uses owner-only mode `0o600`/`0o700` on Unix (zero world-writable files!).
+/// Unlinks symlinks and Windows NTFS reparse points/junctions ONLY inside `dir` (never
+/// following them into external directories) and clears read-only flags on regular files/dirs
+/// so teardown removes every ephemeral sandbox directory cleanly without leaking `%TEMP%`.
 fn clear_readonly_nofollow(dir: &Path) {
     // Fix LOW-02: ensure parent directory itself is owner-accessible (0o700) BEFORE recursing!
     if let Ok(meta) = fs::symlink_metadata(dir) {
         if is_symlink_or_reparse_meta(&meta) {
+            unlink_single_reparse_or_symlink(dir);
             return;
         }
         let mut perms = meta.permissions();
@@ -387,6 +389,7 @@ fn clear_readonly_nofollow(dir: &Path) {
             continue;
         };
         if is_symlink_or_reparse_meta(&meta) {
+            unlink_single_reparse_or_symlink(&p);
             continue;
         }
         let ft = meta.file_type();
@@ -408,6 +411,21 @@ fn clear_readonly_nofollow(dir: &Path) {
                 let _ = fs::set_permissions(&p, perms);
             }
         }
+    }
+}
+
+fn unlink_single_reparse_or_symlink(path: &Path) {
+    #[cfg(windows)]
+    {
+        // Directory junctions / reparse points (e.g. INetCache\Content.IE5) are unlinked safely
+        // with remove_dir without traversing their target; file symlinks use remove_file.
+        if fs::remove_dir(path).is_err() {
+            let _ = fs::remove_file(path);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = fs::remove_file(path);
     }
 }
 
@@ -546,8 +564,18 @@ pub struct HermeticWorkspace {
 impl Drop for HermeticWorkspace {
     fn drop(&mut self) {
         unlink_isolated_cargo_cache_links(&self.sandbox_tmp);
-        clear_readonly_nofollow(&self.root);
-        clear_readonly_nofollow(&self.sandbox_tmp);
+        let base = self._tempdir.path().to_path_buf();
+        for attempt in 0..5u32 {
+            if !base.exists() {
+                break;
+            }
+            clear_readonly_nofollow(&self.root);
+            clear_readonly_nofollow(&self.sandbox_tmp);
+            if fs::remove_dir_all(&base).is_ok() || !base.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40 * u64::from(attempt + 1)));
+        }
     }
 }
 
@@ -1106,5 +1134,58 @@ mod tests {
             .unwrap();
         assert!(res.success, "stderr={}", res.stderr);
         assert_eq!(res.stdout.trim(), "ISOLATED_CARGO_OK");
+    }
+
+    #[test]
+    fn hermetic_workspace_drop_cleans_up_tempdir_and_reparse_points_without_leaks() {
+        let src = tempfile::tempdir().unwrap();
+        fs::write(src.path().join("ok.py"), "print('CLEANUP_OK')\n").unwrap();
+        let external_target = tempfile::tempdir().unwrap();
+        let sentinel = external_target.path().join("keep.txt");
+        fs::write(&sentinel, "do_not_delete").unwrap();
+
+        let sandbox_dir = {
+            let ws = HermeticWorkspace::prepare(src.path(), true).unwrap();
+            let cfg = SandboxConfig {
+                backend: SandboxBackend::Process,
+                timeout_ms: 8_000,
+                ..SandboxConfig::default()
+            };
+            let py = find_python_bin();
+            let res = ws
+                .execute(&[py.into(), "-I".into(), "ok.py".into()], &cfg)
+                .unwrap();
+            assert!(res.success, "stderr={}", res.stderr);
+
+            // Simulate Windows INetCache\Content.IE5 reparse point / junction + read-only file
+            let inet_dir = ws
+                .sandbox_tmp
+                .join("AppData")
+                .join("Local")
+                .join("Microsoft")
+                .join("Windows")
+                .join("INetCache");
+            fs::create_dir_all(&inet_dir).unwrap();
+            let readonly_file = inet_dir.join("container.dat");
+            fs::write(&readonly_file, "cache").unwrap();
+            let mut perms = fs::metadata(&readonly_file).unwrap().permissions();
+            perms.set_readonly(true);
+            fs::set_permissions(&readonly_file, perms).unwrap();
+
+            let link_path = inet_dir.join("Content.IE5");
+            link_readonly_dir_entry(external_target.path(), &link_path);
+
+            ws.root().parent().unwrap().to_path_buf()
+        };
+
+        assert!(
+            !sandbox_dir.exists(),
+            "HermeticWorkspace drop leaked sandbox tempdir: {}",
+            sandbox_dir.display()
+        );
+        assert!(
+            sentinel.is_file(),
+            "Drop cleanup must never traverse reparse points into external target"
+        );
     }
 }

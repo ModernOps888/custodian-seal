@@ -12,7 +12,9 @@ use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
-use verigate_autopoison::{parse_unified_diff, run_autopoisoning, AutopoisonConfig};
+use verigate_autopoison::{
+    parse_unified_diff, run_autopoisoning, AutopoisonConfig, RunnerNotAutoDetectedError,
+};
 use verigate_core::walker::{canonicalize_within_root, walk_repository, RepoWalkConfig};
 use verigate_core::{
     build_escalation_ticket, sanitize_pr_metadata, sign_dsse_in_toto, verify_any_certificate_json,
@@ -272,7 +274,7 @@ fn tool_definitions() -> Value {
                     "trusted_public_keys": { "type": "array", "items": { "type": "string" } },
                     "expected_target_sha256": { "type": "string", "description": "Optional repository target_sha256 binding check" },
                     "require_human_approval": { "type": "boolean", "default": false, "description": "Fail closed unless artifact_kind is human_approval with decision approved" },
-                    "fail_on_blocked": { "type": "boolean", "default": false, "description": "Fail closed if gate_decision is block or human_decision is rejected" }
+                    "fail_on_blocked": { "type": "boolean", "default": true, "description": "Fail closed if gate_decision is block or human_decision is rejected (default: true; pass false to inspect signed BLOCK certificates)" }
                 },
                 "required": ["certificate_json"]
             }
@@ -400,8 +402,24 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &McpConfig, ledger: &RunLedger) 
                 sandbox: sb,
                 ..AutopoisonConfig::default()
             };
-            let rep = run_autopoisoning(&repo, &ap_cfg)?;
-            Ok(serde_json::to_value(&rep)?)
+            match run_autopoisoning(&repo, &ap_cfg) {
+                Ok(rep) => Ok(serde_json::to_value(&rep)?),
+                Err(e) => {
+                    if let Some(unsupported) = e.downcast_ref::<RunnerNotAutoDetectedError>() {
+                        Ok(json!({
+                            "status": "unverified",
+                            "decision": "human_evidence_review",
+                            "obligation": "OBL-POISON-01",
+                            "detected_harness": unsupported.detected_harness,
+                            "test_files_found": unsupported.test_files_found,
+                            "reason": unsupported.message,
+                            "guidance": "Use verigate_verify (degrades cleanly to HUMAN_EVIDENCE_REVIEW) or run custodian CLI with --test-cmd."
+                        }))
+                    } else {
+                        Err(e)
+                    }
+                }
+            }
         }
         "verigate_sanitize_pr" => {
             let raw = require_non_empty_str(args, "raw_text")?;
@@ -463,7 +481,7 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &McpConfig, ledger: &RunLedger) 
             let fail_on_blocked = args
                 .get("fail_on_blocked")
                 .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+                .unwrap_or(true);
             if check.valid
                 && require_human
                 && (check.artifact_kind.as_deref() != Some("human_approval")
@@ -515,5 +533,138 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &McpConfig, ledger: &RunLedger) 
         }
         "verigate_metrics" => Ok(serde_json::to_value(ledger.compute_metrics())?),
         other => Err(anyhow!("unknown Custodian Seal MCP tool: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use verigate_core::generate_keypair_hex;
+
+    fn test_mcp_config(root: PathBuf, priv_key: Zeroizing<String>, pub_key: String) -> McpConfig {
+        McpConfig {
+            workspace_roots: vec![root.clone()],
+            denied_roots: Vec::new(),
+            workspace_registry_path: root.join("workspaces.json"),
+            lock_workspaces: true,
+            ledger_path: root.join("ledger.jsonl"),
+            signing_key_hex: Some(priv_key),
+            trusted_public_keys: vec![pub_key],
+        }
+    }
+
+    #[test]
+    fn mcp_verify_cert_fails_closed_on_block_by_default_and_allows_explicit_override() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("vuln.py"),
+            "def run(x):\n    return eval(x)\n",
+        )
+        .unwrap();
+        let (priv_key, pub_key) = generate_keypair_hex();
+        let cfg = test_mcp_config(dir.path().to_path_buf(), priv_key, pub_key);
+        let ledger = RunLedger::new(cfg.ledger_path.clone());
+
+        let verified_val = dispatch_tool(
+            "verigate_verify",
+            &json!({
+                "repo_path": dir.path().to_string_lossy(),
+                "skip_autopoison": true
+            }),
+            &cfg,
+            &ledger,
+        )
+        .unwrap();
+        assert_eq!(verified_val["bundle"]["decision"], "block");
+        let cert_json = serde_json::to_string(&verified_val).unwrap();
+
+        // Default call (no fail_on_blocked arg) MUST fail closed on signed BLOCK certificate
+        let default_check = dispatch_tool(
+            "verigate_verify_cert",
+            &json!({ "certificate_json": cert_json }),
+            &cfg,
+            &ledger,
+        )
+        .unwrap();
+        assert_eq!(
+            default_check["valid"], false,
+            "default verigate_verify_cert must fail closed on BLOCK cert: {default_check}"
+        );
+        assert_eq!(default_check["gate_decision"], "block");
+        assert!(default_check["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("NON_PASSING_VERDICT"));
+
+        // Explicit fail_on_blocked: false override MUST allow inspecting the signed BLOCK cert
+        let override_check = dispatch_tool(
+            "verigate_verify_cert",
+            &json!({
+                "certificate_json": cert_json,
+                "fail_on_blocked": false
+            }),
+            &cfg,
+            &ledger,
+        )
+        .unwrap();
+        assert_eq!(
+            override_check["valid"], true,
+            "explicit fail_on_blocked: false should verify valid BLOCK cert: {override_check}"
+        );
+        assert_eq!(override_check["gate_decision"], "block");
+    }
+
+    #[test]
+    fn mcp_verify_vitest_repo_degrades_to_human_evidence_review_without_sandbox_block() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("math.ts"),
+            "export function add(a: number, b: number): number {\n    if (a < 0) { throw new Error('neg'); }\n    return a + b;\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("math.test.ts"),
+            "import { describe, it, expect } from 'vitest';\nimport { add } from './math';\ndescribe('add', () => {\n  it('checks values and bounds', () => {\n    expect(add(2, 3)).toBe(5);\n    expect(add(0, 1)).toBe(1);\n    expect(() => add(-1, 1)).toThrow();\n    expect(null).toBeNull();\n    expect('').toBe('');\n  });\n});\n",
+        )
+        .unwrap();
+        let (priv_key, pub_key) = generate_keypair_hex();
+        let cfg = test_mcp_config(dir.path().to_path_buf(), priv_key, pub_key);
+        let ledger = RunLedger::new(cfg.ledger_path.clone());
+
+        let result = dispatch_tool(
+            "verigate_verify",
+            &json!({ "repo_path": dir.path().to_string_lossy() }),
+            &cfg,
+            &ledger,
+        )
+        .unwrap();
+
+        assert_eq!(
+            result["bundle"]["decision"], "human_evidence_review",
+            "Vitest repo must degrade cleanly to human_evidence_review, got: {result}"
+        );
+        let findings = result["bundle"]["findings"].as_array().unwrap();
+        assert!(
+            !findings
+                .iter()
+                .any(|f| f["rule_id"] == "VG-SANDBOX-ERROR"),
+            "Vitest repo must NOT emit Critical VG-SANDBOX-ERROR: {findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f["rule_id"] == "VG-POISON-UNSUPPORTED-RUNNER" && f["severity"] == "info"),
+            "Vitest repo must emit info VG-POISON-UNSUPPORTED-RUNNER: {findings:?}"
+        );
+        let obl_unverified = result["bundle"]["claim_dag"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|c| c["obligations"].as_array().unwrap().iter())
+            .any(|o| o["obligation_id"] == "OBL-POISON-01" && o["status"] == "unverified");
+        assert!(
+            obl_unverified,
+            "OBL-POISON-01 must be explicitly marked unverified in claim_dag"
+        );
     }
 }

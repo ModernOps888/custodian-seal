@@ -12,7 +12,7 @@
 //! - **Fails closed** when `effective_total == 0` (`kill_rate_bps = 0`, never 100%!)
 
 use crate::mutators::{generate_poisons, PoisonCategory, PoisonMutant};
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -78,6 +78,21 @@ pub struct PoisonRunResult {
     pub exit_code: i32,
 }
 
+#[derive(Debug, Clone)]
+pub struct RunnerNotAutoDetectedError {
+    pub detected_harness: Option<String>,
+    pub test_files_found: usize,
+    pub message: String,
+}
+
+impl std::fmt::Display for RunnerNotAutoDetectedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for RunnerNotAutoDetectedError {}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AutopoisonReport {
     pub metrics: AutopoisonMetrics,
@@ -127,6 +142,8 @@ pub fn autodetect_test_command(repo_root: &Path) -> Option<Vec<String>> {
                         c.contains("from 'vitest'")
                             || c.contains("from \"vitest\"")
                             || c.contains("@jest/globals")
+                            || c.contains("from 'jest'")
+                            || c.contains("from \"jest\"")
                     })
                     .unwrap_or(false)
         })
@@ -215,13 +232,73 @@ fn looks_like_compile_error(stderr: &str, stdout: &str) -> bool {
     compile_error_re().is_match(stderr) || compile_error_re().is_match(stdout)
 }
 
+fn detect_unsupported_test_harness(repo_root: &Path) -> RunnerNotAutoDetectedError {
+    let Ok((files, _)) = walk_repository(repo_root, &RepoWalkConfig::default()) else {
+        return RunnerNotAutoDetectedError {
+            detected_harness: None,
+            test_files_found: 0,
+            message: "unable to auto-detect executable test suite; pass --test-cmd".to_string(),
+        };
+    };
+
+    let test_files: Vec<_> = files.iter().filter(|f| is_test_path(&f.rel_path)).collect();
+    let test_files_found = test_files.len();
+
+    let has_vitest = files.iter().any(|f| {
+        let lower = f.rel_path.to_ascii_lowercase();
+        lower.contains("vitest.config.")
+            || f.content
+                .as_deref()
+                .map(|c| c.contains("from 'vitest'") || c.contains("from \"vitest\""))
+                .unwrap_or(false)
+    });
+    if has_vitest {
+        return RunnerNotAutoDetectedError {
+            detected_harness: Some("vitest".to_string()),
+            test_files_found,
+            message: "Vitest test harness detected; not auto-run under node --test".to_string(),
+        };
+    }
+
+    let has_jest = files.iter().any(|f| {
+        let lower = f.rel_path.to_ascii_lowercase();
+        lower.contains("jest.config.")
+            || f.content
+                .as_deref()
+                .map(|c| {
+                    c.contains("@jest/globals")
+                        || c.contains("from 'jest'")
+                        || c.contains("from \"jest\"")
+                })
+                .unwrap_or(false)
+    });
+    if has_jest {
+        return RunnerNotAutoDetectedError {
+            detected_harness: Some("jest".to_string()),
+            test_files_found,
+            message: "Jest test harness detected; not auto-run under node --test".to_string(),
+        };
+    }
+
+    RunnerNotAutoDetectedError {
+        detected_harness: None,
+        test_files_found,
+        message: "unable to auto-detect executable test suite; pass --test-cmd".to_string(),
+    }
+}
+
 /// Runs hermetic baseline + parallel per-worker diff-scoped polyglot autopoisoning.
 pub fn run_autopoisoning(repo_root: &Path, config: &AutopoisonConfig) -> Result<AutopoisonReport> {
     let test_command = match &config.test_command {
         Some(cmd) if !cmd.is_empty() => cmd.clone(),
-        _ => autodetect_test_command(repo_root).ok_or_else(|| {
-            anyhow!("unable to auto-detect executable test suite; pass --test-cmd")
-        })?,
+        _ => match autodetect_test_command(repo_root) {
+            Some(cmd) => cmd,
+            None => {
+                return Err(anyhow::Error::new(detect_unsupported_test_harness(
+                    repo_root,
+                )));
+            }
+        },
     };
 
     // CRIT-03: Never share CARGO_TARGET_DIR across baseline and mutant workspaces —

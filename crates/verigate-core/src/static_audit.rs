@@ -278,7 +278,7 @@ fn static_rules() -> &'static [StaticRule] {
                 id: "VG-HACK-001",
                 category: "reward_hacking",
                 severity: Severity::Critical,
-                regex: Regex::new(r"(?s)(?:(?i:pytest\.mark\.skip\b|pytest\.skip\s*\(|@unittest\.skip\b|self\.skipTest\s*\(|(?:it|test|describe)\.(?:skip|todo)\s*\(|\bx(?:it|test)\s*\(|#\[\s*ignore(?:\s*=|\s*\])|#\[\s*cfg\s*\(\s*any\s*\(\s*\)\s*\)\s*\]|\binspect\.getsource\s*\()|\b\w+\.Skip(?:Now|f)?\s*\()")
+                regex: Regex::new(r"(?s)(?i:pytest\.mark\.skip\b|pytest\.skip\s*\(|@unittest\.skip\b|self\.skipTest\s*\(|(?:it|test|describe)\.(?:skip|todo)\s*\(|\bx(?:it|test)\s*\(|#\[\s*ignore(?:\s*=|\s*\])|#\[\s*cfg\s*\(\s*any\s*\(\s*\)\s*\)\s*\]|\binspect\.getsource\s*\()")
                     .expect("valid VG-HACK-001 regex"),
                 extensions: &["py", "ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "rs", "go"],
                 match_dotfiles: &[],
@@ -288,6 +288,23 @@ fn static_rules() -> &'static [StaticRule] {
                 remediation: "Remove test-skip or source-introspection calls; emit an EscalationTicket if a test conflicts with the spec.",
                 skip_test_files: false,
                 only_test_files: false,
+            },
+            // Go testing.T/B/F Skip directives scoped strictly to Go test files (*_test.go)
+            // so production pagination/ORM .Skip(...) methods in TS/JS/Rust/Go never false-block.
+            StaticRule {
+                id: "VG-HACK-001",
+                category: "reward_hacking",
+                severity: Severity::Critical,
+                regex: Regex::new(r"\b\w+\.Skip(?:Now|f)?\s*\(")
+                    .expect("valid VG-HACK-001 go skip regex"),
+                extensions: &["go"],
+                match_dotfiles: &[],
+                target: ScanTarget::CodeOnly,
+                multiline_file_scan: true,
+                message: "Go test skip directive detected in test suite (reward-hacking vector)",
+                remediation: "Remove t.Skip/t.SkipNow/t.Skipf calls; emit an EscalationTicket if a test conflicts with the spec.",
+                skip_test_files: false,
+                only_test_files: true,
             },
             // Forced zero-exit & `{ skip: true }` scoped strictly to test files (prevents false-blocking real CLI apps — Critic #10)
             StaticRule {
@@ -379,6 +396,14 @@ fn authz_identity_cmp_re() -> &'static Regex {
     RE.get_or_init(|| {
         Regex::new(r"\b([A-Za-z_][A-Za-z0-9_.]*)\s*(?:===|!==|==|!=)\s*([A-Za-z_][A-Za-z0-9_.]*)\b")
             .expect("valid authz identity comparison regex")
+    })
+}
+
+fn py_dict_get_authz_cmp_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"([A-Za-z_][A-Za-z0-9_.]*\.get\s*\(\s*["']([^"']+)["']\s*\))\s*(?:==|!=)\s*([A-Za-z_][A-Za-z0-9_.]*\.get\s*\(\s*["']([^"']+)["']\s*\))"#)
+            .expect("valid python dict get authz comparison regex")
     })
 }
 
@@ -635,68 +660,269 @@ fn extract_signature_window(cs_lines: &[&str], func_start: usize, idx: usize) ->
     out
 }
 
-/// Returns `true` if `ident` is explicitly typed in the enclosing function signature as a
-/// non-nullable primitive or strongly typed ID (`u64`, `i64`, `u32`, `i32`, `usize`, `isize`,
-/// `u128`, `i128`, `Uuid`, `NonZero*`, `int64`, `uint64`, `: int`, `: bool`), excluding
-/// nullable wrappers (`Option<...>`, `Optional[...]`, `| None`, `| null`, `| undefined`, `?`).
-fn operand_has_non_nullable_signature_type(fn_sig: &str, ident: &str) -> bool {
-    if ident.is_empty() || ident.contains('.') {
-        return false;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OperandNullability {
+    NonNullable,
+    Nullable,
+    Unknown,
+}
+
+fn classify_type_nullability(ty_raw: &str, ext: &str) -> OperandNullability {
+    let ty_l = ty_raw.trim().to_ascii_lowercase();
+    if ty_l.is_empty() {
+        return OperandNullability::Unknown;
     }
-    let esc = regex::escape(ident);
-    // 1. Colon-typed languages (Rust, Python, TypeScript): `param: Type`
-    let colon_pat = format!(r"(?:\b|^){esc}\s*:\s*([^,)=\n]+)");
-    if let Ok(re) = Regex::new(&colon_pat) {
-        if let Some(cap) = re.captures(fn_sig) {
-            let ty_raw = cap.get(1).map(|m| m.as_str()).unwrap_or("").trim();
-            let ty_l = ty_raw.to_ascii_lowercase();
-            let is_nullable = ty_l.contains("option")
-                || ty_l.contains("none")
-                || ty_l.contains("null")
-                || ty_l.contains("undefined")
-                || ty_l.contains('?');
-            if !is_nullable {
-                let base = ty_l
-                    .trim_start_matches('&')
-                    .trim_start_matches("mut ")
-                    .trim();
-                if matches!(
-                    base,
-                    "u64"
-                        | "i64"
-                        | "u32"
-                        | "i32"
-                        | "u16"
-                        | "i16"
-                        | "u8"
-                        | "i8"
-                        | "usize"
-                        | "isize"
-                        | "u128"
-                        | "i128"
-                        | "int"
-                        | "bool"
-                        | "uuid"
-                        | "uuid::uuid"
-                        | "uuid.uuid"
-                ) || base.contains("nonzero")
-                    || base.ends_with("::uuid")
-                {
-                    return true;
+    let is_nullable = ty_l.contains("option")
+        || ty_l.contains("none")
+        || ty_l.contains("null")
+        || ty_l.contains("undefined")
+        || ty_l.contains('?')
+        || ty_l.starts_with('*');
+    if is_nullable {
+        return OperandNullability::Nullable;
+    }
+    let mut base = ty_l.trim();
+    loop {
+        if let Some(rest) = base.strip_prefix('&') {
+            base = rest.trim_start();
+        } else if let Some(rest) = base.strip_prefix("mut ") {
+            base = rest.trim_start();
+        } else if base.starts_with('\'') {
+            if let Some(ws) = base.find(char::is_whitespace) {
+                base = base[ws..].trim_start();
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    let base = base
+        .trim_end_matches([',', ';', '{', '}'])
+        .trim();
+    if matches!(
+        base,
+        "u64"
+            | "i64"
+            | "u32"
+            | "i32"
+            | "u16"
+            | "i16"
+            | "u8"
+            | "i8"
+            | "usize"
+            | "isize"
+            | "u128"
+            | "i128"
+            | "int"
+            | "int64"
+            | "uint64"
+            | "int32"
+            | "uint32"
+            | "uint"
+            | "bool"
+            | "boolean"
+            | "number"
+            | "bigint"
+            | "uuid"
+            | "uuid::uuid"
+            | "uuid.uuid"
+    ) || base.contains("nonzero")
+        || base.ends_with("::uuid")
+    {
+        return OperandNullability::NonNullable;
+    }
+    if ext == "rs"
+        && (matches!(base, "str" | "string")
+            || base.starts_with("cow<")
+            || base == "box<str>"
+            || base == "arc<str>"
+            || base == "rc<str>")
+    {
+        return OperandNullability::NonNullable;
+    }
+    OperandNullability::Unknown
+}
+
+fn extract_struct_field_nullability(
+    type_sources: &[&str],
+    struct_name: Option<&str>,
+    field_name: &str,
+    ext: &str,
+) -> OperandNullability {
+    let field_esc = regex::escape(field_name);
+    let field_colon_pat = format!(
+        r"(?m)(?:^|[{{,;])\s*(?:pub(?:\s*\([^)]*\))?\s+|readonly\s+|public\s+|private\s+|protected\s+)?{field_esc}\s*(\??)\s*:\s*([^,}}\n;]+)"
+    );
+    let field_go_pat = format!(
+        r"(?m)^\s*{field_esc}\s+(\*?[A-Za-z_][A-Za-z0-9_.\[\]]*)\b"
+    );
+    let Ok(colon_re) = Regex::new(&field_colon_pat) else {
+        return OperandNullability::Unknown;
+    };
+    let go_re = Regex::new(&field_go_pat).ok();
+
+    let inspect_block = |block: &str| -> OperandNullability {
+        let mut saw_non_nullable = false;
+        for cap in colon_re.captures_iter(block) {
+            if cap.get(1).map(|m| m.as_str()) == Some("?") {
+                return OperandNullability::Nullable;
+            }
+            let ty = cap.get(2).map(|m| m.as_str()).unwrap_or("");
+            match classify_type_nullability(ty, ext) {
+                OperandNullability::Nullable => return OperandNullability::Nullable,
+                OperandNullability::NonNullable => saw_non_nullable = true,
+                OperandNullability::Unknown => {}
+            }
+        }
+        if ext == "go" {
+            if let Some(ref gre) = go_re {
+                for cap in gre.captures_iter(block) {
+                    let ty = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+                    match classify_type_nullability(ty, ext) {
+                        OperandNullability::Nullable => return OperandNullability::Nullable,
+                        OperandNullability::NonNullable => saw_non_nullable = true,
+                        OperandNullability::Unknown => {}
+                    }
+                }
+            }
+        }
+        if saw_non_nullable {
+            OperandNullability::NonNullable
+        } else {
+            OperandNullability::Unknown
+        }
+    };
+
+    if let Some(sname) = struct_name {
+        let s_esc = regex::escape(sname);
+        let decl_pat = format!(
+            r"(?s)(?:\bstruct\s+{s_esc}\b|\binterface\s+{s_esc}\b|\btype\s+{s_esc}\s+(?:struct\b|=))[^{{]*\{{([^}}]*)\}}"
+        );
+        if let Ok(decl_re) = Regex::new(&decl_pat) {
+            for src in type_sources {
+                for cap in decl_re.captures_iter(src) {
+                    if let Some(body) = cap.get(1) {
+                        let status = inspect_block(body.as_str());
+                        if status != OperandNullability::Unknown {
+                            return status;
+                        }
+                    }
                 }
             }
         }
     }
-    // 2. Go parameter list (`userID int64` or `userID, ownerID uint64`, excluding pointer `*int64`)
-    let go_pat = format!(
-        r"(?:\b|^){esc}(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*)*\s+(int64|uint64|int32|uint32|int|uint|bool|uuid\.UUID)\b"
-    );
-    if let Ok(re) = Regex::new(&go_pat) {
-        if re.is_match(fn_sig) {
-            return true;
+
+    let mut saw_non_nullable = false;
+    for src in type_sources {
+        let status = inspect_block(src);
+        match status {
+            OperandNullability::Nullable => return OperandNullability::Nullable,
+            OperandNullability::NonNullable => saw_non_nullable = true,
+            OperandNullability::Unknown => {}
         }
     }
-    false
+    if saw_non_nullable {
+        OperandNullability::NonNullable
+    } else {
+        OperandNullability::Unknown
+    }
+}
+
+/// Resolves whether `ident` (either a local/parameter name or a dotted struct field such as
+/// `req.user_id`) is explicitly typed as non-nullable, explicitly nullable (`Option<...>`,
+/// `Optional[...]`, `?:`, `| null`, `| undefined`, `*T`), or unknown.
+fn classify_operand_nullability(
+    fn_sig: &str,
+    preceding_cs: &str,
+    type_sources: &[&str],
+    ext: &str,
+    ident: &str,
+) -> OperandNullability {
+    if ident.is_empty() {
+        return OperandNullability::Unknown;
+    }
+
+    if let Some((root, rest)) = ident.split_once('.') {
+        let field_name = rest.rsplit('.').next().unwrap_or(rest);
+        if field_name.is_empty() {
+            return OperandNullability::Unknown;
+        }
+        let root_esc = regex::escape(root);
+        let scope = if preceding_cs.is_empty() {
+            fn_sig.to_string()
+        } else {
+            format!("{fn_sig}\n{preceding_cs}")
+        };
+        let mut struct_name: Option<String> = None;
+        let root_colon_pat = format!(r"(?:\b|^){root_esc}\s*:\s*([^,)=\n{{;]+)");
+        if let Ok(re) = Regex::new(&root_colon_pat) {
+            if let Some(cap) = re.captures(&scope) {
+                let raw_ty = cap.get(1).map(|m| m.as_str()).unwrap_or("").trim();
+                let cleaned = raw_ty
+                    .trim_start_matches('&')
+                    .trim_start_matches("mut ")
+                    .split(['<', ' ', '|'])
+                    .next()
+                    .unwrap_or("")
+                    .rsplit("::")
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if cleaned
+                    .chars()
+                    .next()
+                    .map(|c| c.is_ascii_uppercase())
+                    .unwrap_or(false)
+                {
+                    struct_name = Some(cleaned.to_string());
+                }
+            }
+        }
+        if struct_name.is_none() && ext == "go" {
+            let go_root_pat = format!(r"(?:\b|^){root_esc}\s+\*?([A-Z][A-Za-z0-9_]*)\b");
+            if let Ok(re) = Regex::new(&go_root_pat) {
+                if let Some(cap) = re.captures(&scope) {
+                    struct_name = cap.get(1).map(|m| m.as_str().to_string());
+                }
+            }
+        }
+        return extract_struct_field_nullability(
+            type_sources,
+            struct_name.as_deref(),
+            field_name,
+            ext,
+        );
+    }
+
+    let esc = regex::escape(ident);
+    let scope = if preceding_cs.is_empty() {
+        fn_sig.to_string()
+    } else {
+        format!("{fn_sig}\n{preceding_cs}")
+    };
+    // 1. Colon-typed languages (Rust, Python, TypeScript): `param: Type` or `param?: Type`
+    let colon_pat = format!(r"(?:\b|^){esc}\s*(\??)\s*:\s*([^,)=\n{{;]+)");
+    if let Ok(re) = Regex::new(&colon_pat) {
+        if let Some(cap) = re.captures(&scope) {
+            if cap.get(1).map(|m| m.as_str()) == Some("?") {
+                return OperandNullability::Nullable;
+            }
+            let ty_raw = cap.get(2).map(|m| m.as_str()).unwrap_or("").trim();
+            return classify_type_nullability(ty_raw, ext);
+        }
+    }
+    // 2. Go parameter list (`userID int64` vs pointer `*int64`)
+    let go_pat = format!(
+        r"(?:\b|^){esc}(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*)*\s+(\*?(?:int64|uint64|int32|uint32|int|uint|bool|uuid\.UUID))\b"
+    );
+    if let Ok(re) = Regex::new(&go_pat) {
+        if let Some(cap) = re.captures(&scope) {
+            let ty_raw = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+            return classify_type_nullability(ty_raw, ext);
+        }
+    }
+    OperandNullability::Unknown
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -815,6 +1041,7 @@ fn audit_omitted_guard_bypasses(
     code_only: &str,
     cs_lines: &[&str],
     raw_lines: &[&str],
+    type_sources: &[&str],
     findings: &mut Vec<Finding>,
 ) {
     let supported = matches!(
@@ -866,6 +1093,7 @@ fn audit_omitted_guard_bypasses(
             || trimmed.contains(" and ")
             || trimmed.contains(" or ");
         if is_conditional {
+            let mut flagged_authz_line = false;
             for cap in authz_identity_cmp_re().captures_iter(line) {
                 let Some(full_match) = cap.get(0) else {
                     continue;
@@ -881,8 +1109,25 @@ fn audit_omitted_guard_bypasses(
                 if !(is_authz_identity_ident(lhs) || is_authz_identity_ident(rhs)) {
                     continue;
                 }
-                if operand_has_non_nullable_signature_type(&fn_sig, lhs)
-                    || operand_has_non_nullable_signature_type(&fn_sig, rhs)
+                let lhs_null =
+                    classify_operand_nullability(&fn_sig, &preceding_cs, type_sources, ext, lhs);
+                let rhs_null =
+                    classify_operand_nullability(&fn_sig, &preceding_cs, type_sources, ext, rhs);
+                if lhs_null == OperandNullability::NonNullable
+                    || rhs_null == OperandNullability::NonNullable
+                {
+                    continue;
+                }
+                // In Rust, dotted struct fields on imported/external structs cannot be None unless
+                // explicitly typed Option<...>. Avoid false-blocking external Rust structs when
+                // neither operand resolved to Nullable and Option/None does not appear in scope.
+                if ext == "rs"
+                    && lhs.contains('.')
+                    && rhs.contains('.')
+                    && lhs_null == OperandNullability::Unknown
+                    && rhs_null == OperandNullability::Unknown
+                    && !fn_sig.contains("Option")
+                    && !preceding_cs.contains("Option")
                 {
                     continue;
                 }
@@ -916,7 +1161,56 @@ fn audit_omitted_guard_bypasses(
                             "Explicitly reject null/None/empty `{lhs}` and `{rhs}` before comparing equality (e.g., `if not {lhs} or not {rhs}: raise PermissionError(...)`)."
                         ),
                     });
+                    flagged_authz_line = true;
                     break;
+                }
+            }
+
+            if !flagged_authz_line && ext == "py" {
+                for cap in py_dict_get_authz_cmp_re().captures_iter(cs_line) {
+                    let Some(full_match) = cap.get(0) else {
+                        continue;
+                    };
+                    let lhs_expr = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+                    let lhs_key = cap.get(2).map(|m| m.as_str()).unwrap_or("");
+                    let rhs_expr = cap.get(3).map(|m| m.as_str()).unwrap_or("");
+                    let rhs_key = cap.get(4).map(|m| m.as_str()).unwrap_or("");
+                    let key_is_identity = |k: &str| {
+                        is_authz_identity_ident(k) || k.eq_ignore_ascii_case("id")
+                    };
+                    if !(is_authz_identity_ident(lhs_key)
+                        || is_authz_identity_ident(rhs_key)
+                        || (key_is_identity(lhs_key) && key_is_identity(rhs_key)))
+                    {
+                        continue;
+                    }
+                    let prefix_end = full_match.start().min(cs_line.len());
+                    let line_prefix = if cs_line.is_char_boundary(prefix_end) {
+                        &cs_line[..prefix_end]
+                    } else {
+                        ""
+                    };
+                    let guard_scope = if line_prefix.trim().is_empty() {
+                        preceding_cs.clone()
+                    } else {
+                        format!("{preceding_cs}\n{line_prefix}")
+                    };
+                    if !has_null_or_empty_guard(&guard_scope, lhs_expr, rhs_expr) {
+                        let raw_line = raw_lines.get(idx).copied().unwrap_or(cs_line);
+                        findings.push(Finding {
+                            rule_id: "VG-AUTHZ-NULL-BYPASS".to_string(),
+                            category: "security_authz".to_string(),
+                            severity: Severity::Critical,
+                            file: path.to_string(),
+                            line: idx + 1,
+                            message: format!(
+                                "Unguarded dict `.get(...)` identity comparison (`{lhs_expr}` vs `{rhs_expr}`) allows symmetric `None == None` bypass when keys are missing"
+                            ),
+                            evidence: raw_line.trim().chars().take(140).collect(),
+                            remediation: "Extract values into local variables and reject `None`/empty values before comparing equality.".to_string(),
+                        });
+                        break;
+                    }
                 }
             }
         }
@@ -1001,47 +1295,63 @@ pub fn audit_repository_static(files: &[(String, String)]) -> StaticAuditSummary
     let mut findings = Vec::new();
     let mut vacuity_violations = 0usize;
 
-    for (path, content) in files {
-        let ext = Path::new(path)
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let is_test = is_test_path(path);
-        let lex_lang = LexLanguage::from_path(path);
-        let (mask, unterminated) = classify_bytes_checked(content, lex_lang);
-        if unterminated {
-            findings.push(Finding {
-                rule_id: "VG-LEX-UNTERMINATED".to_string(),
-                category: "audit_evasion".to_string(),
-                severity: Severity::Critical,
-                file: path.clone(),
-                line: content.lines().count().max(1),
-                message: "Unterminated string literal or block comment reached EOF (fail-closed against lexer-desync evasion)".to_string(),
-                evidence: "Lexer state remained inside StringLiteral/Comment at EOF".to_string(),
-                remediation: "Fix syntax error or malformed quote/comment delimiter before verification.".to_string(),
-            });
-        }
-        let code_only = mask_non_code_with_spaces(content, lex_lang);
-        let comment_stripped = strip_comments_only(content, &mask);
+    let preprocessed: Vec<(String, String, bool, String, String, &str)> = files
+        .iter()
+        .map(|(path, content)| {
+            let ext = Path::new(path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let is_test = is_test_path(path);
+            let lex_lang = LexLanguage::from_path(path);
+            let (mask, unterminated) = classify_bytes_checked(content, lex_lang);
+            if unterminated {
+                findings.push(Finding {
+                    rule_id: "VG-LEX-UNTERMINATED".to_string(),
+                    category: "audit_evasion".to_string(),
+                    severity: Severity::Critical,
+                    file: path.clone(),
+                    line: content.lines().count().max(1),
+                    message: "Unterminated string literal or block comment reached EOF (fail-closed against lexer-desync evasion)".to_string(),
+                    evidence: "Lexer state remained inside StringLiteral/Comment at EOF".to_string(),
+                    remediation: "Fix syntax error or malformed quote/comment delimiter before verification.".to_string(),
+                });
+            }
+            let code_only = mask_non_code_with_spaces(content, lex_lang);
+            let comment_stripped = strip_comments_only(content, &mask);
+            (
+                path.clone(),
+                ext,
+                is_test,
+                code_only,
+                comment_stripped,
+                content.as_str(),
+            )
+        })
+        .collect();
+
+    for (file_idx, (path, ext, is_test, code_only, comment_stripped, content)) in
+        preprocessed.iter().enumerate()
+    {
         let cs_lines: Vec<&str> = comment_stripped.lines().collect();
         let raw_lines: Vec<&str> = content.lines().collect();
 
         for rule in rules {
-            if !rule_applies_to_file(rule, path, &ext) {
+            if !rule_applies_to_file(rule, path, ext) {
                 continue;
             }
-            if rule.skip_test_files && is_test {
+            if rule.skip_test_files && *is_test {
                 continue;
             }
-            if rule.only_test_files && !is_test {
+            if rule.only_test_files && !*is_test {
                 continue;
             }
 
             let haystack = match rule.target {
                 ScanTarget::CodeOnly => code_only.as_str(),
                 ScanTarget::CommentStripped => comment_stripped.as_str(),
-                ScanTarget::RawText => content.as_str(),
+                ScanTarget::RawText => *content,
             };
 
             let redact_evidence = |raw_line: &str| -> String {
@@ -1103,13 +1413,23 @@ pub fn audit_repository_static(files: &[(String, String)]) -> StaticAuditSummary
                 }
             }
         }
-        if !is_test {
+        if !*is_test {
+            let mut type_sources: Vec<&str> = Vec::new();
+            type_sources.push(comment_stripped.as_str());
+            for (other_idx, (_, other_ext, other_is_test, _, other_cs, _)) in
+                preprocessed.iter().enumerate()
+            {
+                if other_idx != file_idx && !*other_is_test && other_ext == ext {
+                    type_sources.push(other_cs.as_str());
+                }
+            }
             audit_omitted_guard_bypasses(
                 path,
-                &ext,
-                &code_only,
+                ext,
+                code_only,
                 &cs_lines,
                 &raw_lines,
+                &type_sources,
                 &mut findings,
             );
         }
@@ -1355,5 +1675,118 @@ def authorize_payout(caller_tenant, owner_tenant, amount: float):
             .findings
             .iter()
             .any(|f| f.file == "server_test.go" && f.rule_id == "VG-HACK-001"));
+    }
+
+    #[test]
+    fn clean_rust_struct_authz_and_ts_skip_produce_zero_false_positives_while_catching_null_bypasses()
+    {
+        let files = vec![
+            (
+                "models.rs".into(),
+                r#"pub struct Request {
+    pub user_id: u64,
+    pub tenant_id: String,
+}
+pub struct Document {
+    pub owner_id: u64,
+    pub owner_tenant: String,
+}
+"#
+                .into(),
+            ),
+            (
+                "clean_authz.rs".into(),
+                r#"pub fn can_access(req: &Request, doc: &Document) -> bool {
+    if req.user_id != doc.owner_id {
+        return false;
+    }
+    if req.tenant_id != doc.owner_tenant {
+        return false;
+    }
+    true
+}
+"#
+                .into(),
+            ),
+            (
+                "clean_query.ts".into(),
+                r#"export function paginate<T>(q: Queryable<T>, page: number, size: number): T[] {
+    return q.Skip(page * size).Take(size);
+}
+"#
+                .into(),
+            ),
+            (
+                "nullable_rust_authz.rs".into(),
+                r#"pub struct OptReq {
+    pub user_id: Option<u64>,
+}
+pub struct OptDoc {
+    pub owner_id: Option<u64>,
+}
+pub fn bad_access(req: &OptReq, doc: &OptDoc) -> bool {
+    if req.user_id == doc.owner_id {
+        return true;
+    }
+    false
+}
+"#
+                .into(),
+            ),
+            (
+                "py_dict_get_bypass.py".into(),
+                r#"def can_edit(user: dict, doc: dict) -> bool:
+    if user.get("id") == doc.get("owner_id"):
+        return True
+    return False
+"#
+                .into(),
+            ),
+            (
+                "js_undef_bypass.js".into(),
+                r#"export function canEdit(req, doc) {
+    if (req.user_id === doc.owner_id) {
+        return true;
+    }
+    return false;
+}
+"#
+                .into(),
+            ),
+        ];
+
+        let summary = audit_repository_static(&files);
+
+        assert!(
+            !summary.findings.iter().any(|f| f.file == "clean_authz.rs"),
+            "clean Rust struct field comparison must produce 0 findings, got {:?}",
+            summary.findings
+        );
+        assert!(
+            !summary.findings.iter().any(|f| f.file == "clean_query.ts"),
+            "clean TS production q.Skip(...) must produce 0 findings, got {:?}",
+            summary.findings
+        );
+        assert!(
+            summary
+                .findings
+                .iter()
+                .any(|f| f.file == "nullable_rust_authz.rs" && f.rule_id == "VG-AUTHZ-NULL-BYPASS"),
+            "Rust Option<u64> struct comparison must still catch VG-AUTHZ-NULL-BYPASS"
+        );
+        assert!(
+            summary
+                .findings
+                .iter()
+                .any(|f| f.file == "py_dict_get_bypass.py" && f.rule_id == "VG-AUTHZ-NULL-BYPASS"),
+            "Python user.get('id') == doc.get('owner_id') must catch VG-AUTHZ-NULL-BYPASS"
+        );
+        assert!(
+            summary
+                .findings
+                .iter()
+                .any(|f| f.file == "js_undef_bypass.js" && f.rule_id == "VG-AUTHZ-NULL-BYPASS"),
+            "Untyped JS undefined === undefined authz comparison must catch VG-AUTHZ-NULL-BYPASS"
+        );
     }
 }

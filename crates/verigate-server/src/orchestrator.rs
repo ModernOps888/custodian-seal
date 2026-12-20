@@ -12,6 +12,7 @@ use std::fmt;
 use std::path::Path;
 use verigate_autopoison::{
     parse_unified_diff, run_autopoisoning, AutopoisonConfig, AutopoisonReport,
+    RunnerNotAutoDetectedError,
 };
 use verigate_core::walker::{walk_repository, RepoWalkConfig};
 use verigate_core::{
@@ -235,6 +236,7 @@ pub fn run_verification_pipeline(
     // Layer 3: Hermetic Parallel Per-Worker Polyglot Code & Oracle Autopoisoning
     let mut autopoison_report: Option<AutopoisonReport> = None;
     let mut autopoison_error: Option<String> = None;
+    let mut unsupported_test_runner: Option<String> = None;
     if !opts.skip_autopoison && risk.tier >= RiskTier::Tier1Standard {
         let diff_lines: Option<HashMap<String, HashSet<usize>>> = opts
             .diff_text
@@ -280,20 +282,47 @@ pub fn run_verification_pipeline(
                 autopoison_report = Some(rep);
             }
             Err(e) => {
-                let msg = format!("{e:#}");
-                findings.push(Finding {
-                    rule_id: "VG-SANDBOX-ERROR".to_string(),
-                    category: "execution_error".to_string(),
-                    severity: Severity::Critical,
-                    file: ".".to_string(),
-                    line: 1,
-                    message: format!("Autopoisoning execution failed: {msg}"),
-                    evidence: "Sandbox or test-runner failure prevented verification".to_string(),
-                    remediation:
-                        "Verify test runner availability, sandbox backend, or pass --test-cmd."
+                if let Some(unsupported) = e.downcast_ref::<RunnerNotAutoDetectedError>() {
+                    findings.push(Finding {
+                        rule_id: "VG-POISON-UNSUPPORTED-RUNNER".to_string(),
+                        category: "unverified_surface".to_string(),
+                        severity: Severity::Info,
+                        file: ".".to_string(),
+                        line: 1,
+                        message: format!(
+                            "OBL-POISON-01 UNVERIFIED: {} (degraded to HUMAN_EVIDENCE_REVIEW instead of false BLOCK)",
+                            unsupported.message
+                        ),
+                        evidence: match &unsupported.detected_harness {
+                            Some(harness) => format!(
+                                "Detected unsupported test harness `{harness}` ({} test file(s)); safe auto-detection skipped",
+                                unsupported.test_files_found
+                            ),
+                            None => format!(
+                                "No auto-detected test runner matched ({} test file(s) found)",
+                                unsupported.test_files_found
+                            ),
+                        },
+                        remediation: "Run via CLI with explicit `--test-cmd` for dynamic autopoisoning, or pass `skip_autopoison: true` over MCP for static + oracle review.".to_string(),
+                    });
+                    unsupported_test_runner = Some(unsupported.message.clone());
+                } else {
+                    let msg = format!("{e:#}");
+                    findings.push(Finding {
+                        rule_id: "VG-SANDBOX-ERROR".to_string(),
+                        category: "execution_error".to_string(),
+                        severity: Severity::Critical,
+                        file: ".".to_string(),
+                        line: 1,
+                        message: format!("Autopoisoning execution failed: {msg}"),
+                        evidence: "Sandbox or test-runner failure prevented verification"
                             .to_string(),
-                });
-                autopoison_error = Some(msg);
+                        remediation:
+                            "Verify test runner availability, sandbox backend, or pass --test-cmd."
+                                .to_string(),
+                    });
+                    autopoison_error = Some(msg);
+                }
             }
         }
     }
@@ -426,6 +455,11 @@ pub fn run_verification_pipeline(
         || zero_effective_poisons
         || (diff_scoped && risk.tier >= RiskTier::Tier1Standard)
     {
+        if let Some(ref reason) = unsupported_test_runner {
+            decision_reasons.push(format!(
+                "HUMAN_EVIDENCE_REVIEW: OBL-POISON-01 UNVERIFIED ({reason}); run CLI with --test-cmd or complete manual evidence review"
+            ));
+        }
         if diff_scoped && risk.tier >= RiskTier::Tier1Standard {
             decision_reasons.push(
                 "HUMAN_EVIDENCE_REVIEW: Caller-supplied diff scoped autopoisoning to a subset of lines; full repo assay required for AUTO_APPROVE".to_string(),

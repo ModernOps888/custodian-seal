@@ -22,3 +22,6 @@ Thumbs.db
 crates/verigate-autopoison/src/lexer.rs
 crates/verigate-cli/src/orchestrator.rs
 crates/verigate-cli/src/bench.rs
+
+# Local marketing/export PDFs (never committed to source repo)
+docs/*.pdf

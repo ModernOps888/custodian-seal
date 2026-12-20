@@ -709,7 +709,7 @@ async function fetchHealth() {
     const data = await res.json();
     state.health = data;
     state.csrfToken = data.csrf_token || "";
-    $("brand-version").textContent = `Local Instrument v${data.version || "0.3.0"}`;
+    $("brand-version").textContent = `Local Instrument v${data.version || "0.3.1"}`;
     $("pill-sandbox").textContent = formatIsolationLabel(data.isolation_grade, data.sandbox_backend);
     $("pill-sandbox").title = `Backend: ${data.sandbox_backend} (${data.isolation_grade || ""})`;
     $("pill-sandbox-grade").textContent = data.isolation_grade || data.sandbox_backend;
