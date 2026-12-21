@@ -89,8 +89,13 @@ fn empty_input_re() -> &'static Regex {
 fn negative_zero_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        // Match negative literals or `0` passed as call/assert argument (avoids `for i in 0..5`)
-        Regex::new(r"(?:[(,]\s*-\d+\b|[(,]\s*0\s*[,)])").expect("valid neg/zero regex")
+        // Match negative literals or `0` passed as call/assert or slice/vec/array literal arguments
+        // (e.g. `f(-1)`, `f(0)`, `Some(&[-1])`, `Some(&[0, 500])`, `vec![0]`, `f([0])`),
+        // while avoiding range loops (`0..5`) and collection indexing (`items[0]`, `items[-1]`).
+        Regex::new(
+            r"(?:(?:[(,={]|\&\s*\[|vec!\s*\[|[(,={]\s*\[)\s*-\d+\b|[(,]\s*0(?:\.0+)?(?:_[a-z0-9]+)?\s*[,)]|(?:&\s*\[|vec!\s*\[|[(,={]\s*\[)\s*0(?:\.0+)?(?:_[a-z0-9]+)?\s*[,\])])",
+        )
+        .expect("valid neg/zero regex")
     })
 }
 
@@ -940,5 +945,15 @@ mod tests {
             0,
         );
         assert_eq!(dag[1].obligations[0].status, ObligationStatus::Unverified);
+    }
+
+    #[test]
+    fn slice_and_vec_negative_zero_boundaries_recognized_without_indexing_false_positives() {
+        assert!(negative_zero_re().is_match("assert_eq!(cap_batch_fees(Some(&[-1])), Err(\"neg\"));"));
+        assert!(negative_zero_re().is_match("assert_eq!(cap_batch_fees(Some(&[0, 500])), Ok(vec![0, 500]));"));
+        assert!(negative_zero_re().is_match("assert_eq!(sum_list([0]), 0);"));
+        assert!(negative_zero_re().is_match("assert_eq!(clamp(0_u64), 0_u64);"));
+        assert!(!negative_zero_re().is_match("for i in 0..5 { total += items[0]; }"));
+        assert!(!negative_zero_re().is_match("let last = items[-1];"));
     }
 }

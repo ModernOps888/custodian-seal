@@ -1397,7 +1397,7 @@ dependencies = [
 
 [[package]]
 name = "verigate-autopoison"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "regex",
@@ -1415,7 +1415,7 @@ dependencies = [
 
 [[package]]
 name = "verigate-cli"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1434,7 +1434,7 @@ dependencies = [
 
 [[package]]
 name = "verigate-core"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "base64",
@@ -1453,7 +1453,7 @@ dependencies = [
 
 [[package]]
 name = "verigate-oracle"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "regex",
@@ -1464,7 +1464,7 @@ dependencies = [
 
 [[package]]
 name = "verigate-sandbox"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "hex",
@@ -1478,7 +1478,7 @@ dependencies = [
 
 [[package]]
 name = "verigate-server"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "axum",
