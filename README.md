@@ -288,7 +288,7 @@ Good security tools state what they cannot prove as clearly as what they can:
 Custodian Seal works completely standalone. If you run autonomous coding agents in production, it pairs cleanly with two other Apache/MIT Rust tools from Infinity Tech Stack (zero hard coupling):
 - **[ChronoFact](https://infinitytechstack.uk/chronofact)** ([GitHub](https://github.com/ModernOps888/chronofact)) for temporal grounding and claim verification.
 - **[Project SPINE](https://infinitytechstack.uk/spine)** ([GitHub](https://github.com/ModernOps888/spine)) for conversational anti-sycophancy and pushback enforcement.
-- **[Triad Gate](https://github.com/ModernOps888/triad-gate)** — optional zero-coupling Rust orchestrator, 8-topology ablation benchmark harness, and unified Control Plane GUI across all three binaries.
+- **[Triad Gate](https://github.com/ModernOps888/triad-gate)** for optional zero-coupling Rust orchestration, 8-topology ablation benchmarking, and a unified Control Plane GUI across all three binaries.
 
 For enterprise AI verification architecture, sovereign deployment, or custom CI gate integration, see **[infinitytechstack.uk/custodian-seal](https://infinitytechstack.uk/custodian-seal)** and **[infinitytechstack.uk/consulting](https://infinitytechstack.uk/consulting)**.
 
