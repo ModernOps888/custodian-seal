@@ -1,4 +1,4 @@
-name: 'Custodian Seal — AI Code Verification Gate'
+name: 'Custodian Seal - AI Code Verification Gate'
 description: 'Hermetic anti-cheat sandbox, SPINE framing/Trojan-Source sanitizer, polyglot Code & Oracle Autopoisoning, and Ed25519/SARIF proof-carrying PR certificate.'
 inputs:
   repo-path:

@@ -150,8 +150,20 @@ Custodian Seal went through three separate adversarial reviews prior to release:
 
 ## Quick Start
 
-### Build From Source
-Requires Rust 1.80+ (`cargo`).
+### One-Command Binary Install (CLI, MCP Server & Embedded Cockpit UI)
+
+```powershell
+# Windows (PowerShell, fail-closed SHA-256 verified single binary, zero Rust/MSVC Build Tools required)
+$p="$env:TEMP\custodian-install.ps1"; irm https://github.com/ModernOps888/custodian-seal/releases/latest/download/install.ps1 -OutFile $p; powershell -ExecutionPolicy Bypass -File $p; Remove-Item $p -Force
+```
+
+```bash
+# Linux / macOS (uses prebuilt release binary when published, or falls back to Cargo)
+f="$(mktemp)" && curl -fsSL https://github.com/ModernOps888/custodian-seal/releases/latest/download/install.sh -o "$f" && sh "$f"; rm -f "$f"
+```
+
+### Or Build From Source
+Requires Rust 1.80+ (`cargo`) and a local C toolchain for `tree-sitter` grammars.
 
 ```bash
 git clone https://github.com/ModernOps888/custodian-seal.git
