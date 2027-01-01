@@ -30,7 +30,7 @@ const MAX_CLI_INPUT_BYTES: u64 = 16 * 1024 * 1024;
 #[command(
     name = "custodian",
     version,
-    about = "Custodian Seal — 2027 AI Code Verification, Autopoisoning & Proof-Carrying Control Plane"
+    about = "Custodian Seal - 2027 AI Code Verification, Autopoisoning & Proof-Carrying Control Plane"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -1015,7 +1015,7 @@ fn run() -> Result<ExitCode> {
                 println!(
                     "========================================================================"
                 );
-                println!("  CUSTODIAN SEAL — 9 REAL-WORLD ENTERPRISE INCIDENT LIVE PROOFS");
+                println!("  CUSTODIAN SEAL - 9 REAL-WORLD ENTERPRISE INCIDENT LIVE PROOFS");
                 println!(
                     "========================================================================"
                 );
@@ -1052,7 +1052,7 @@ fn run() -> Result<ExitCode> {
                 println!(
                     "========================================================================"
                 );
-                println!("  CUSTODIAN SEAL — LONGITUDINAL DOGFOOD PRECISION SCORECARD");
+                println!("  CUSTODIAN SEAL - LONGITUDINAL DOGFOOD PRECISION SCORECARD");
                 println!(
                     "========================================================================"
                 );

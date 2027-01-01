@@ -12,7 +12,7 @@
       $p="$env:TEMP\custodian-install.ps1"; irm https://github.com/ModernOps888/custodian-seal/releases/latest/download/install.ps1 -OutFile $p; powershell -ExecutionPolicy Bypass -File $p; Remove-Item $p -Force
 
     Optional environment overrides:
-      $env:CUSTODIAN_VERSION          = "v0.3.2"
+      $env:CUSTODIAN_VERSION          = "v0.3.3"
       $env:CUSTODIAN_INSTALL_DIR      = "$env:LOCALAPPDATA\custodian-seal\bin"
       $env:CUSTODIAN_ALLOW_UNVERIFIED = "1"
 #>

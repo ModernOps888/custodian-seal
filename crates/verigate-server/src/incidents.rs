@@ -1,8 +1,8 @@
-//! 9 Real-World 2025–2026 Enterprise AI-Coding Incident Live Proofs (`verigate-server::incidents`).
+//! 9 Real-World 2025-2026 Enterprise AI-Coding Incident Live Proofs (`verigate-server::incidents`).
 //!
 //! Every single incident executes REAL Python, TypeScript (Node v24), Rust (`cargo test`),
 //! Lean 4/Dafny vacuity, `Eq@DFuzz`, sandbox containment, and pinned-key Ed25519 cryptography
-//! live on the host — zero mocked metrics, zero faked numbers.
+//! live on the host - zero mocked metrics, zero faked numbers.
 
 use crate::orchestrator::{run_verification_pipeline, VerifyOptions};
 use anyhow::{anyhow, Result};

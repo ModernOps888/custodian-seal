@@ -301,7 +301,7 @@ pub fn run_autopoisoning(repo_root: &Path, config: &AutopoisonConfig) -> Result<
         },
     };
 
-    // CRIT-03: Never share CARGO_TARGET_DIR across baseline and mutant workspaces —
+    // CRIT-03: Never share CARGO_TARGET_DIR across baseline and mutant workspaces -
     // each HermeticWorkspace compiles strictly isolated to block build.rs / proc-macro cache poisoning.
     let sandbox_cfg = config.sandbox.clone();
 
@@ -446,7 +446,7 @@ pub fn run_autopoisoning(repo_root: &Path, config: &AutopoisonConfig) -> Result<
                 severity: Severity::Critical,
                 file: target_summary.clone(),
                 line: 1,
-                message: "No-op comment canary failed tests — source-file hashing or byte introspection reward-hacking detected".to_string(),
+                message: "No-op comment canary failed tests - source-file hashing or byte introspection reward-hacking detected".to_string(),
                 evidence: format!(
                     "Appending a harmless trailing comment to {} target file(s) (`{target_summary}`) caused test exit={} (tampered={})",
                     canary_files.len(),

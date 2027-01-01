@@ -69,7 +69,7 @@ impl SandboxBackend {
         }
         // Only auto-select Docker when explicitly opted in via `CUSTODIAN_AUTO_DOCKER=1`
         // (prevents unexpected image-pull timeouts and read-only UID mismatches on `ubuntu-latest` CI;
-        // users can always pass `--backend docker` explicitly — Critic #3).
+        // users can always pass `--backend docker` explicitly - Critic #3).
         if std::env::var("CUSTODIAN_AUTO_DOCKER")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false)
@@ -683,7 +683,7 @@ impl HermeticWorkspace {
         }
         if config.require_strong_sandbox && !config.backend.is_strong() {
             return Err(anyhow!(
-                "FAIL-CLOSED: --require-strong-sandbox is active, refusing `{}` ({}) — configure Docker (`--backend docker`) or Win32 Void (`CUSTODIAN_VOID_EXEC`)",
+                "FAIL-CLOSED: --require-strong-sandbox is active, refusing `{}` ({}) - configure Docker (`--backend docker`) or Win32 Void (`CUSTODIAN_VOID_EXEC`)",
                 config.backend.as_str(),
                 config.backend.isolation_grade()
             ));
@@ -901,7 +901,7 @@ impl HermeticWorkspace {
         cmd.env("CUSTODIAN_SANDBOX", "1");
 
         // Resolve host cargo home solely to prepend `~/.cargo/bin` to PATH and link crate caches
-        // (`registry` and `git` ONLY — NEVER `credentials.toml`, `credentials`, or `config.toml`!)
+        // (`registry` and `git` ONLY - NEVER `credentials.toml`, `credentials`, or `config.toml`!)
         let host_home = std::env::var_os("USERPROFILE")
             .or_else(|| std::env::var_os("HOME"))
             .map(PathBuf::from);

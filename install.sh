@@ -5,7 +5,7 @@
 #   f="$(mktemp)" && curl -fsSL https://github.com/ModernOps888/custodian-seal/releases/latest/download/install.sh -o "$f" && sh "$f"; rm -f "$f"
 #
 # Optional environment overrides:
-#   CUSTODIAN_VERSION=v0.3.2
+#   CUSTODIAN_VERSION=v0.3.3
 #   CUSTODIAN_INSTALL_DIR=$HOME/.local/bin
 #   CUSTODIAN_ALLOW_UNVERIFIED=1
 #   CUSTODIAN_FORCE=1

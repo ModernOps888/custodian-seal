@@ -2,9 +2,9 @@
 //!
 //! Security-by-Design controls:
 //! - Loopback bind (`127.0.0.1`) enforced unless explicit `--allow-remote-unsafe` is passed
-//! - Strict `Host` header validation middleware on all routes (blocks DNS rebinding — HIGH-01)
+//! - Strict `Host` header validation middleware on all routes (blocks DNS rebinding - HIGH-01)
 //! - Fail-closed CSRF verification (`Sec-Fetch-Site`, `Origin`, and per-session `X-Custodian-Token`) on all `POST /api/*` routes
-//! - Concurrency cap (`tokio::sync::Semaphore`, max 2 concurrent assays/incident suites -> 429 on saturation — HIGH-02)
+//! - Concurrency cap (`tokio::sync::Semaphore`, max 2 concurrent assays/incident suites -> 429 on saturation - HIGH-02)
 //! - Strict `canonicalize_within_root` workspace confinement on `POST /api/verify` (403 outside root)
 //! - Zero arbitrary command execution over HTTP (safe auto-detected runners only)
 //! - Strict CSP (`default-src 'self'`), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`

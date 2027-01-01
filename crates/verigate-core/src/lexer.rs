@@ -861,7 +861,7 @@ fn lex_lean(bytes: &[u8], mask: &mut [ByteKind]) -> bool {
             }
             continue;
         }
-        // Lean 4 Char literal (`'"'`, `'\''`) — skips primed identifiers `t'` safely
+        // Lean 4 Char literal (`'"'`, `'\''`) - skips primed identifiers `t'` safely
         if bytes[i] == b'\'' {
             if let Some(end) = match_char_literal(bytes, i) {
                 for slot in &mut mask[i..end] {

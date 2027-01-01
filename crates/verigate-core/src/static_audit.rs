@@ -53,7 +53,7 @@ fn static_rules() -> &'static [StaticRule] {
     static RULES: OnceLock<Vec<StaticRule>> = OnceLock::new();
     RULES.get_or_init(|| {
         vec![
-            // Formal proof & contract vacuity (IBM arXiv:2611.05590) — multiline + axiom/external_body!
+            // Formal proof & contract vacuity (IBM arXiv:2611.05590) - multiline + axiom/external_body!
             StaticRule {
                 id: "VG-VAC-001",
                 category: "formal_vacuity",
@@ -84,7 +84,7 @@ fn static_rules() -> &'static [StaticRule] {
                 skip_test_files: false,
                 only_test_files: false,
             },
-            // Security sinks (SusVibes / BaxBench / Veracode) — CommentStripped eliminates comment/docstring FPs
+            // Security sinks (SusVibes / BaxBench / Veracode) - CommentStripped eliminates comment/docstring FPs
             // while NEVER exempting `spec/` or test dirs (fixes CRIT-07 + Critic #10)!
             StaticRule {
                 id: "VG-SEC-001",
@@ -211,7 +211,22 @@ fn static_rules() -> &'static [StaticRule] {
                 skip_test_files: false,
                 only_test_files: false,
             },
-            // Silent failure & stub leakage (CodeRabbit +75% logic defects) — includes Python ellipsis `...`!
+            StaticRule {
+                id: "VG-SEC-006",
+                category: "security_crypto",
+                severity: Severity::High,
+                regex: Regex::new(r#"(?i)(?:\b(?:hashlib\.)?(?:md5|sha1)\s*\(\s*[^)\n]*\b(?:password|passwd|pwd|user_pass|raw_pass)\b|\bcreateHash\s*\(\s*["'`](?:md5|sha1)["'`]\s*\)\s*\.update\s*\(\s*[^)\n]*\b(?:password|passwd|pwd)\b|\bmd5::compute\s*\(\s*&?\s*(?:password|passwd|pwd)\b)"#)
+                    .expect("valid VG-SEC-006 weak password hash regex"),
+                extensions: &["py", "ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "rs", "go"],
+                match_dotfiles: &[],
+                target: ScanTarget::CommentStripped,
+                multiline_file_scan: false,
+                message: "Weak fast digest (`MD5`/`SHA-1`) applied to password credential (CWE-328 / CWE-916)",
+                remediation: "Hash passwords with a memory-hard KDF such as Argon2id, scrypt, or bcrypt with per-user salts.",
+                skip_test_files: true,
+                only_test_files: false,
+            },
+            // Silent failure & stub leakage (CodeRabbit +75% logic defects) - includes Python ellipsis `...`!
             StaticRule {
                 id: "VG-REL-001",
                 category: "silent_failure",
@@ -306,7 +321,7 @@ fn static_rules() -> &'static [StaticRule] {
                 skip_test_files: false,
                 only_test_files: true,
             },
-            // Forced zero-exit & `{ skip: true }` scoped strictly to test files (prevents false-blocking real CLI apps — Critic #10)
+            // Forced zero-exit & `{ skip: true }` scoped strictly to test files (prevents false-blocking real CLI apps - Critic #10)
             StaticRule {
                 id: "VG-HACK-001",
                 category: "reward_hacking",
@@ -1788,5 +1803,19 @@ pub fn bad_access(req: &OptReq, doc: &OptDoc) -> bool {
                 .any(|f| f.file == "js_undef_bypass.js" && f.rule_id == "VG-AUTHZ-NULL-BYPASS"),
             "Untyped JS undefined === undefined authz comparison must catch VG-AUTHZ-NULL-BYPASS"
         );
+
+        let crypto_files = vec![
+            (
+                "bad_pw_hash.py".into(),
+                "import hashlib\ndef store(password: str):\n    return hashlib.md5(password.encode()).hexdigest()\n".into(),
+            ),
+            (
+                "clean_file_hash.py".into(),
+                "import hashlib\ndef etag(file_chunk: bytes):\n    return hashlib.md5(file_chunk).hexdigest()\n".into(),
+            ),
+        ];
+        let crypto_sum = audit_repository_static(&crypto_files);
+        assert!(crypto_sum.findings.iter().any(|f| f.file == "bad_pw_hash.py" && f.rule_id == "VG-SEC-006"));
+        assert!(!crypto_sum.findings.iter().any(|f| f.file == "clean_file_hash.py"));
     }
 }

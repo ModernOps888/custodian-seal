@@ -1558,7 +1558,7 @@ pub fn render_sarif(cert: &SignedVerificationCertificate) -> serde_json::Value {
 pub fn render_markdown_evidence_packet(cert: &SignedVerificationCertificate) -> String {
     let b = &cert.bundle;
     let mut md = String::new();
-    let _ = writeln!(md, "# {PRODUCT_NAME} — Proof-Carrying Evidence Packet\n");
+    let _ = writeln!(md, "# {PRODUCT_NAME} - Proof-Carrying Evidence Packet\n");
     let _ = writeln!(
         md,
         "- **Decision:** `{}` | **Trust Index:** `{}/100` | **Risk Tier:** `{}`",
@@ -1635,7 +1635,7 @@ pub fn render_markdown_evidence_packet(cert: &SignedVerificationCertificate) -> 
                     .counterexample
                     .as_deref()
                     .or(o.evidence_ref.as_deref())
-                    .unwrap_or("—");
+                    .unwrap_or("-");
                 let _ = writeln!(
                     md,
                     "| `{}` {} | `{}` {} | **{}** | {} |",
@@ -1655,7 +1655,7 @@ pub fn render_markdown_evidence_packet(cert: &SignedVerificationCertificate) -> 
         for f in &b.findings {
             let _ = writeln!(
                 md,
-                "- **[{}]** `{}` (`{}:{}`): {} — *Fix:* {}",
+                "- **[{}]** `{}` (`{}:{}`): {} - *Fix:* {}",
                 f.severity.badge(),
                 escape_markdown_cell(&f.rule_id),
                 escape_markdown_cell(&f.file),
@@ -1678,7 +1678,7 @@ pub fn render_text_summary(cert: &SignedVerificationCertificate) -> String {
     );
     let _ = writeln!(
         out,
-        "  {} — PROOF-CARRYING VERIFICATION CERTIFICATE  |  v{}",
+        "  {} - PROOF-CARRYING VERIFICATION CERTIFICATE  |  v{}",
         PRODUCT_NAME.to_ascii_uppercase(),
         b.tool_version
     );

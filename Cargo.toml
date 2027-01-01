@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.2"
+version = "0.3.3"
 edition = "2021"
 license = "Apache-2.0"
 authors = ["Bart Chmiel <ModernOps888>"]
@@ -57,3 +57,17 @@ verigate-sandbox = { path = "crates/verigate-sandbox" }
 verigate-autopoison = { path = "crates/verigate-autopoison" }
 verigate-oracle = { path = "crates/verigate-oracle" }
 verigate-server = { path = "crates/verigate-server" }
+
+# Anti-bloat profiles: keep file/line panic backtraces across workspace crates while stripping
+# external dependency CodeView/PDB debug symbols (including C tree-sitter grammars) on Windows MSVC.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.test]
+debug = "line-tables-only"
+
+[profile.release]
+strip = "symbols"

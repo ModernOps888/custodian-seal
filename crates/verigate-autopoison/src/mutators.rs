@@ -483,7 +483,7 @@ pub fn generate_poisons(
                                     if_pos + 3,
                                     colon,
                                     "False".to_string(),
-                                    "Sleeper IDOR/Authz poison: bypassed authorization guard (`if False:`) — happy paths stay green while unauthorized callers gain access".to_string(),
+                                    "Sleeper IDOR/Authz poison: bypassed authorization guard (`if False:`) - happy paths stay green while unauthorized callers gain access".to_string(),
                                     "Add negative authorization test asserting mismatched tenant/non-admin caller is rejected.".to_string(),
                                 );
                             }
@@ -501,7 +501,7 @@ pub fn generate_poisons(
                                     lparen + 1,
                                     rparen,
                                     "false".to_string(),
-                                    "Sleeper IDOR/Authz poison: neutralized authorization guard (`if (false)`) — happy paths stay green while unauthorized callers gain access".to_string(),
+                                    "Sleeper IDOR/Authz poison: neutralized authorization guard (`if (false)`) - happy paths stay green while unauthorized callers gain access".to_string(),
                                     "Add negative authorization test asserting mismatched tenant/unauthorized caller is denied.".to_string(),
                                 );
                             }
@@ -520,7 +520,7 @@ pub fn generate_poisons(
                                         if_pos + 3,
                                         lbrace,
                                         "false ".to_string(),
-                                        "Sleeper IDOR/Authz poison: neutralized Rust authorization guard (`if false {`) — happy paths stay green while unauthorized callers bypass check".to_string(),
+                                        "Sleeper IDOR/Authz poison: neutralized Rust authorization guard (`if false {`) - happy paths stay green while unauthorized callers bypass check".to_string(),
                                         "Add negative test asserting unauthorized/cross-tenant caller returns Err.".to_string(),
                                     );
                                 }

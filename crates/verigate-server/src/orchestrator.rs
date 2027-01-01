@@ -261,7 +261,7 @@ pub fn run_verification_pipeline(
             ..AutopoisonConfig::default()
         };
 
-        // Explicit match — NEVER swallow sandbox/config/IO errors (fixes CRIT-09 / C4!)
+        // Explicit match - NEVER swallow sandbox/config/IO errors (fixes CRIT-09 / C4!)
         match run_autopoisoning(repo_root, &ap_cfg) {
             Ok(rep) => {
                 findings.extend(rep.findings.iter().cloned());
@@ -405,7 +405,7 @@ pub fn run_verification_pipeline(
         if ap.total_poisons_executed > 0 && effective == 0 {
             hard_block = true;
             decision_reasons.push(format!(
-                "BLOCK: Fail-closed — 0 effective poison evaluations ({} compile errors, {} timeouts)",
+                "BLOCK: Fail-closed - 0 effective poison evaluations ({} compile errors, {} timeouts)",
                 ap.poisons_compile_error, ap.poisons_timed_out
             ));
         } else if effective > 0 && ap.kill_rate_bps < required_kill_bps {

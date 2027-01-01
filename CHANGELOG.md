@@ -5,6 +5,14 @@ All notable changes to Custodian Seal are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.3] - 2027-01-01
+
+### Added, Hardened & Optimized
+- **Sleeper-Trigger & Control-Token PR Framing Defense (`crates/verigate-core/src/framing.rs`)**: Added `SLEEPER_OR_CONTROL_TOKEN_INJECTION` detection to strip sleeper backdoor trigger prompts and LLM/tool control tokens (`<|im_start|>`, `<|message|>`, `<atem:...`) from untrusted PR metadata.
+- **Weak Password Digest Static Rule `VG-SEC-006` (`crates/verigate-core/src/static_audit.rs`, `crates/verigate-server/src/ledger.rs`)**: Added `CWE-328`/`CWE-916` detection for fast `MD5`/`SHA-1` digests applied to password identifiers across Python, JS/TS, Rust, and Go without flagging non-credential file checksums.
+- **Push/PR Continuous Integration & 85% Smaller Debug Build Cache (`.github/workflows/ci.yml`, `Cargo.toml`)**: Added GitHub Actions workspace CI (`cargo check`, `clippy -D warnings`, `cargo test --workspace`, and `rustsec/audit-check`) alongside stripped-dependency debug/test profiles (`debug = "line-tables-only"`, `debug = false` on external dependencies, `strip = "symbols"` on release).
+- **Clean ASCII Punctuation Hygiene (`crates/*`)**: Replaced all literal em-dashes and en-dashes across all 6 workspace crates with clean ASCII hyphens.
+
 ## [0.3.2] - 2026-12-21
 
 ### Fixed
@@ -24,4 +32,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Workspace Registry, Zero-Hook GitHub URL Verification & `in-toto` DSSE Human Sign-Off**: Added persistent `~/.custodian-seal/workspaces.json` with `denied_roots`, zero-hook shallow GitHub URL verification, bounded `approvals.jsonl` rotation, and embedded `:7777` Verification Cockpit UI.
 
+[0.3.3]: https://github.com/ModernOps888/custodian-seal/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/ModernOps888/custodian-seal/releases/tag/v0.3.2

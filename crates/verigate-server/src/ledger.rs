@@ -484,7 +484,7 @@ impl RunLedger {
                         metrics.oracle_or_silent_failure_catches += 1;
                     }
                     "security_secrets" | "security_injection" | "security_rce" | "security_tls"
-                    | "supply_chain" | "formal_vacuity" => {
+                    | "security_crypto" | "supply_chain" | "formal_vacuity" => {
                         metrics.security_or_secret_catches += 1;
                     }
                     _ => {}
